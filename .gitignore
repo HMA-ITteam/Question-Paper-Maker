@@ -1,0 +1,20 @@
+# Environment and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generated output and local snapshots
+output/
+snapshots/
+
+# Personal files that must not be published
+Moderate Pharmacist answer key.docx
+consider yourself as a 15 years exp.txt
+*.docx.bak
+~$*
+
+# Keep the question-paper template and the test fixtures
+!QNS.docx
+!tests/fixtures/*
