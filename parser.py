@@ -23,7 +23,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from rapidfuzz import fuzz, process
 
 from answerkey import apply_answer_keys
-from models import Line, ParseReport, Question, QuestionItem, SourceStats, normalize_answer
+from models import DuplicateRecord, Line, ParseReport, Question, QuestionItem, SourceStats, normalize_answer
 from readers import ReadError, normalize_text, read_file
 
 # Two stems whose normalised text is at least this similar are treated as duplicates.
@@ -36,9 +36,11 @@ NEAR_DUPLICATE_MIN_LENGTH = 20
 # --------------------------------------------------------------------------- #
 # "1.", "1)", "Q1.", "Q 1:", "Question 3)"  -> new numbered question
 # "Que. 12 text", "Question 3: text", "Q4) text"  -> explicit question number
-_Q_KEYWORD_RE = re.compile(r"^(?:Que(?:stion)?s?|Q)\s*\.?\s*(\d{1,3})\s*[.):\-]?(?:\s+|$)", re.IGNORECASE)
+_Q_KEYWORD_RE = re.compile(r"^(?:Que(?:stion)?s?|Q)\s*\.?\s*(\d{1,3})\s*[.):\-]*(?:\s+|$)", re.IGNORECASE)
 # "12. text", "3) text"  -> bare number; an option when it is the next expected option
-_Q_BARE_RE = re.compile(r"^(\d{1,3})\s*[.):](?:\s+|$)")
+# Faculties often type "39.Which ..." or "37.. SPECT" with no space; a digit after the dot ("6.5") is a decimal.
+_Q_BARE_RE = re.compile(r"^(\d{1,3})\s*[.):]{1,2}(?:\s+|(?=[^\W\d_])|$)")
+_NUMBER_SPACE_RE = re.compile(r"^(\d{1,3})\s+([^\W\d_].*)$")
 _ROMAN_RE = re.compile(r"^(?:[ivx]+|[IVX]+)$")
 # Options never exceed this many in a single MCQ; bare numbers above it start a question.
 MAX_OPTIONS = 6
@@ -65,7 +67,9 @@ _ITEM_PLAIN_RE = re.compile(r"^([A-Za-z]|[^\W\d_A-Za-z]|[ivxIVX]{2,5})[.)](?:\s+
 _BULLET_RE = re.compile(r"^[-*•●▪◦‣–]\s+(\S.*)$")
 
 # Inline options on the same line: "... (a) 3  (b) 5  (c) 7  (d) 9"
-_INLINE_OPT_RE = re.compile(r"(?<![^\s(])\(?([a-eA-E])\)\s*(?=\S)")
+_INLINE_OPT_RE = re.compile(r"(?<![^\s(])\(?([a-eA-E])[ \t]?\)\s*(?=\S)")
+# "1 . text", "A . text", "a )text": justified or tabbed documents put a space before the label's dot or bracket
+_LABEL_GAP_RE = re.compile(r"^(\(?\s*(?:\d{1,3}|[A-Za-z]|[ivxIVX]{2,4}))[ \t\u00a0]+([.):])(?=\s|[^\W\d_]|$)")
 
 # Page numbers and page furniture.
 # "Page 3", "3 of 9", "3/9". A bare number is NOT matched here: it may be an option such as "22" or
@@ -309,7 +313,11 @@ def _match_item(text: str) -> Optional[List[str]]:
     """Return [label, body] if ``text`` starts with an option/sub-part marker."""
     m = _ITEM_PAREN_RE.match(text)
     if m:
-        return [m.group(1), m.group(2)]
+        label, body = m.group(1), m.group(2)
+        # "(CT)?" or "(MRI) scan" is wrapped stem text; real labels are one letter, a roman numeral or a number
+        if len(label) > 1 and label.isalpha() and label.isascii() and not _ROMAN_RE.match(label) and len(set(label.lower())) > 1:
+            return None
+        return [label, body]
     m = _ITEM_PLAIN_RE.match(text)
     if m:
         return [m.group(1), m.group(2) or ""]  # "a)" alone: the option is a picture
@@ -318,6 +326,18 @@ def _match_item(text: str) -> Optional[List[str]]:
 
 def _as_item(text: str) -> List[str]:
     return _match_item(text) or ["", text]
+
+
+def _typed_question_count(lines: Sequence[Line]) -> int:
+    """Lines that start a question by a typed number ("12. Which ...") and are not Word list items."""
+    count = 0
+    for ln in lines:
+        if ln.group is not None or ln.list_level is not None or not ln.text:
+            continue
+        marker = _question_marker(ln.text)
+        if marker and (len(marker[2].split()) >= 4 or "?" in marker[2]):
+            count += 1
+    return count
 
 
 def _question_list_id(lines: Sequence[Line]) -> Optional[int]:
@@ -337,6 +357,8 @@ def _question_list_id(lines: Sequence[Line]) -> Optional[int]:
             with_marks[ln.list_id] += 1
     if with_marks:
         return with_marks.most_common(1)[0][0]
+    if _typed_question_count(lines) >= 3:
+        return None  # the questions are typed ("1. ..."); every Word list is an option list
     if all_items:
         # Question items are separated by their options, so the list's items come in runs of one;
         # an option list comes in runs of four or five. The list with the shortest runs holds the questions.
@@ -416,6 +438,9 @@ def segment(lines: Sequence[Line]) -> List[_Draft]:
     numbered_mode = numbered_markers >= 2
     question_list = _question_list_id(lines)
 
+    typed_mode = _typed_question_count(lines) >= 3
+    option_list: Dict[str, Optional[int]] = {"id": None}  # the Word list the current question's options come from
+
     drafts: List[_Draft] = []
     current: Optional[_Draft] = None
     current_group: Optional[int] = None
@@ -424,11 +449,12 @@ def segment(lines: Sequence[Line]) -> List[_Draft]:
 
     def start(stem: str, number: int = 0, images: Sequence[bytes] = ()) -> _Draft:
         draft = _Draft(stem=stem, number=number, ordinal=len(drafts) + 1, images=list(images))
+        option_list["id"] = None
         drafts.append(draft)
         return draft
 
     for ln in lines:
-        text = ln.text
+        text = _LABEL_GAP_RE.sub(r"\1\2", ln.text)
 
         if ln.table is not None:
             if current is not None and current.table is None:
@@ -469,6 +495,11 @@ def segment(lines: Sequence[Line]) -> List[_Draft]:
             continue
 
         marker = _question_marker(text)
+        if marker is None and typed_mode and ln.list_level is None and ln.group is None:
+            # "30 xeroradiography is mainly used for cancer:" - the dot after the number was forgotten
+            missing_dot = _NUMBER_SPACE_RE.match(text)
+            if missing_dot and int(missing_dot.group(1)) == last_number + 1 and len(missing_dot.group(2).split()) >= 4:
+                marker = (False, int(missing_dot.group(1)), missing_dot.group(2))
         if marker is not None:
             explicit, number, rest = marker
             # A bare "2." directly after a question is its option 2, not question 2,
@@ -512,13 +543,22 @@ def segment(lines: Sequence[Line]) -> List[_Draft]:
         # Word lists: items of the question list start questions; items of any other
         # list (typically a., b., c. option lists) are options of the current question.
         if (
-            question_list is not None
+            (question_list is not None or typed_mode)
             and ln.list_id is not None
             and ln.list_id != question_list
             and current is not None
             and (ln.list_level or 0) == 0
         ):
-            _add_item(current, str(len(current.items) + 1), text, ln.images)
+            # Faculties mix layouts: a list item of another list can still be the next question
+            # (it ends with "?", the previous question already has its options, or the list changed).
+            asks = text.rstrip().endswith(("?", "؟")) and len(text.split()) >= 4
+            complete = len(current.items) >= MAX_OPTIONS
+            switched = len(current.items) >= 4 and option_list["id"] not in (None, ln.list_id)
+            if not ((asks and len(current.items) >= 2) or complete or switched):
+                option_list["id"] = ln.list_id
+                _add_item(current, str(len(current.items) + 1), text, ln.images)
+                continue
+            current = start(text, 0, ln.images)
             continue
 
         if ln.list_level == 0:
@@ -802,7 +842,49 @@ def _origin(question: Question) -> str:
     return f"{question.source}, question {question.source_no}" if question.source_no else question.source
 
 
-def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
+def _option_key(item: QuestionItem) -> str:
+    return _key(item.text) + "#" + _picture_signature(item.images)
+
+
+def _answer_option(question: Question) -> Optional[str]:
+    """The content of the option the question's answer letter points at (None if unknown)."""
+    if not question.answer:
+        return None
+    position = ord(question.answer[0].upper()) - ord("A")
+    if 0 <= position < len(question.items):
+        return _option_key(question.items[position])
+    return None
+
+
+def _merge_answers(kept: Question, removed: Question) -> Tuple[str, bool]:
+    """Compare the answers of a question and its duplicate by option *text*, not by letter.
+
+    The copy may list the options in another order, so "B" in one is not "B" in the other.
+    A missing answer on the kept question is filled in from the copy, translated to the kept
+    question's own option letter. Returns (note, conflict).
+    """
+    if not removed.answer:
+        return "", False
+    wanted = _answer_option(removed)
+    if wanted is None:
+        return f"duplicate's answer {removed.answer} does not point at one of its options", False
+    keys = [_option_key(i) for i in kept.items]
+    if kept.answer:
+        current = _answer_option(kept)
+        if current == wanted:
+            return "answers agree", False
+        note = f"answers differ: kept copy says {kept.answer}, the duplicate says {removed.answer} (different option)"
+        kept.flags.append("answer differs from its duplicate: check the key")
+        return note, True
+    if wanted in keys:
+        kept.answer = chr(ord("A") + keys.index(wanted))
+        return f"answer {kept.answer} taken from the duplicate", False
+    return "duplicate has an answer but its option is not among the kept question's options", False
+
+
+def dedupe(
+    questions: Iterable[Question], records: Optional[List[DuplicateRecord]] = None
+) -> Tuple[List[Question], int]:
     """Remove exact and near-identical questions, keeping the first occurrence.
 
     Two questions are duplicates when their stems are identical, or nearly so
@@ -811,6 +893,8 @@ def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
     several "Directions: choose the correctly spelt word" questions) are kept.
     Pictures count as content: the same words over a different figure are not duplicates.
     Options listed in a different order are the same question.
+
+    Every removed copy is appended to ``records`` (when given) with the question it duplicates.
 
     Returns:
         (unique questions in original order, number removed)
@@ -830,8 +914,15 @@ def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
         sorted_key = f"{stem_key}|{stem_pictures}|{'|'.join(sorted(item_keys))}"
         twin = exact_seen.get(exact_key, exact_seen.get(sorted_key))
         if twin is not None:
-            unique[twin].also_in.append(_origin(question))
-            unique[twin].answer = unique[twin].answer or question.answer
+            kept = unique[twin]
+            kept.also_in.append(_origin(question))
+            note, conflict = _merge_answers(kept, question)
+            if records is not None:
+                same_order = exact_seen.get(exact_key) is not None
+                records.append(DuplicateRecord(
+                    removed=question, kept=kept, similarity=100, answer_note=note, answer_conflict=conflict,
+                    reason="Identical" if same_order else "Same options in a different order",
+                ))
             removed += 1
             continue
 
@@ -846,7 +937,7 @@ def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
                 score_cutoff=NEAR_DUPLICATE_THRESHOLD,
                 limit=None,
             )
-            for _, _, pos in similar:
+            for _, score, pos in similar:
                 _, other_items_key, _ = candidates[pos]
                 if not items_key or not other_items_key or (
                     fuzz.ratio(items_key, other_items_key) >= NEAR_DUPLICATE_THRESHOLD
@@ -854,7 +945,12 @@ def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
                     is_duplicate = True
                     kept = unique[candidates[pos][2]]
                     kept.also_in.append(_origin(question))
-                    kept.answer = kept.answer or question.answer
+                    note, conflict = _merge_answers(kept, question)
+                    if records is not None:
+                        records.append(DuplicateRecord(
+                            removed=question, kept=kept, similarity=int(score), answer_note=note,
+                            answer_conflict=conflict, reason="Near-identical",
+                        ))
                     break
         if is_duplicate:
             removed += 1
@@ -872,9 +968,6 @@ def dedupe(questions: Iterable[Question]) -> Tuple[List[Question], int]:
 # Orchestration                                                               #
 # --------------------------------------------------------------------------- #
 ProgressCallback = Callable[[int, int, str], None]
-
-
-DIFFICULTY_LEVELS = ("Easy", "Medium", "Hard")
 
 
 def _numbering_notes(questions: Sequence[Question]) -> List[str]:
@@ -901,17 +994,17 @@ def parse_grouped(
     progress: Optional[ProgressCallback] = None,
     answer_keys: Optional[Sequence[Tuple[str, str, bytes]]] = None,
 ) -> ParseReport:
-    """Parse files uploaded in difficulty folders into one de-duplicated pool.
+    """Parse files uploaded in blocks into one de-duplicated pool.
 
-    Every question is tagged with the folder (difficulty) it came from. Duplicates
-    are removed across all folders; when the same question is in two folders, the
-    copy from the folder listed first is kept.
+    Every question is tagged with the block it came from (``Question.difficulty`` holds the
+    block name). Duplicates are removed across all blocks; when the same question is in two
+    blocks, the copy from the block listed first is kept.
 
     Args:
-        groups: ``(difficulty, [(file name, bytes), ...])`` pairs, e.g. ``("Easy", files)``.
+        groups: ``(block name, [(file name, bytes), ...])`` pairs, e.g. ``("Block 1", files)``.
         progress: Optional callback ``(index, total, label)`` for UI updates.
         answer_keys: Optional ``(bank label, key file name, key bytes)`` triples. The bank
-            label is the question file's ``"Easy: name.pdf"`` style label.
+            label is the question file's ``"Block 1: name.pdf"`` style label.
     """
     report = ParseReport()
     pooled: List[Question] = []
@@ -942,10 +1035,14 @@ def parse_grouped(
             report.sources.append(stats)
 
     report.key_notes, report.key_checks = apply_answer_keys(pooled, answer_keys or [])
-    unique, removed = dedupe(pooled)
+    records: List[DuplicateRecord] = []
+    unique, removed = dedupe(pooled, records)
     for uid, question in enumerate(unique, start=1):
         question.uid = uid
+    for offset, record in enumerate(records, start=len(unique) + 1):
+        record.removed.uid = offset  # a left-out copy gets an id too, so the user can take it back
     report.questions = unique
+    report.duplicates = records
     report.duplicates_removed = removed
     return report
 

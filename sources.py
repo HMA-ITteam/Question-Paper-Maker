@@ -36,6 +36,8 @@ def build_source_report(paper: Paper, meta: PaperMeta, when: datetime | None = N
     lines: List[str] = [title, "=" * len(title)]
     if meta.exam_name.strip():
         lines.append(f"Exam: {meta.exam_name.strip()}")
+    if paper.post:
+        lines.append(f"Post: {paper.post}")
     lines += [
         f"Created: {when:%Y-%m-%d %H:%M}",
         f"Questions in this set: {len(paper.questions)}",
@@ -65,6 +67,8 @@ def build_source_report(paper: Paper, meta: PaperMeta, when: datetime | None = N
         )
         snippet = " ".join((question.stem or "[question is a picture]").split())
         lines.append("      " + (snippet if len(snippet) <= 90 else snippet[:87] + "..."))
+        if paper.shared_with.get(question.uid):
+            lines.append("      also used in the paper(s) of post: " + ", ".join(paper.shared_with[question.uid]))
         for other in question.also_in:
             lines.append(f"      same question also found (and removed) in: {other}")
     lines.append("")

@@ -66,7 +66,7 @@ class Question:
     source: str = ""
     kind: str = "descriptive"
     flags: List[str] = field(default_factory=list)
-    difficulty: str = ""  # "Easy", "Medium" or "Hard": the folder the question was uploaded in
+    difficulty: str = ""  # name of the block (upload group) the question came from; used for the per-block split
     source_no: int = 0  # the question's number in the source document (0 = unknown)
     also_in: List[str] = field(default_factory=list)  # duplicates of this question removed from other places
     answer: str = ""  # correct option as a letter "A".."E" ("" = unknown)
@@ -114,6 +114,18 @@ class KeyCheck:
 
 
 @dataclass
+class DuplicateRecord:
+    """A question that was left out as a duplicate, and the question it was judged a copy of."""
+
+    removed: "Question"  # the left-out copy (keeps its own options and its own answer)
+    kept: "Question"  # the question that stayed in the pool
+    reason: str = ""  # "Identical", "Same options in a different order" or "Near-identical"
+    similarity: int = 100  # 0-100, text similarity of the two stems
+    answer_note: str = ""  # how the two answers compare ("" = nothing to say)
+    answer_conflict: bool = False  # both have an answer and they point at different option texts
+
+
+@dataclass
 class ParseReport:
     """Result of parsing every uploaded file into one unified pool."""
 
@@ -122,6 +134,7 @@ class ParseReport:
     sources: List[SourceStats] = field(default_factory=list)
     key_notes: List[str] = field(default_factory=list)  # what happened with each uploaded answer key
     key_checks: List[KeyCheck] = field(default_factory=list)  # one verification per uploaded key
+    duplicates: List[DuplicateRecord] = field(default_factory=list)  # every left-out copy, for review
 
     @property
     def total_extracted(self) -> int:
@@ -146,6 +159,9 @@ class Paper:
 
     label: str
     questions: List[Question] = field(default_factory=list)
+    post: str = ""  # the exam post this set belongs to (empty when there is only one)
+    meta: Optional["PaperMeta"] = None  # header for this paper when it differs from the shared one
+    shared_with: dict = field(default_factory=dict)  # question uid -> earlier posts that also used it
 
     @property
     def opening_uids(self) -> tuple:

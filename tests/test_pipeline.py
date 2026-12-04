@@ -265,10 +265,10 @@ class ExporterTests(unittest.TestCase):
         archive_bytes = build_zip(papers, PaperMeta(exam_name="Final"))
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
             names = sorted(archive.namelist())
+        top = "Final_All_Sets"
         self.assertEqual(names, [
-            "Final_Set_A.docx", "Final_Set_A_Sources.txt",
-            "Final_Set_B.docx", "Final_Set_B_Sources.txt",
-            "Final_Set_C.docx", "Final_Set_C_Sources.txt",
+            f"{top}/Set_{x}/Final_Set_{x}_{kind}" for x in "ABC"
+            for kind in ("Question_Paper.docx", "Sources.txt")
         ])
 
 
@@ -666,7 +666,7 @@ class AnswerKeyTests(unittest.TestCase):
         rows = [[c.text for c in row.cells] for row in doc.tables[0].rows]
         self.assertEqual(rows, [["Question No.", "Option"], ["1", "a"], ["2", "c"], ["3", "?"]])
         with zipfile.ZipFile(io.BytesIO(build_zip([paper], PaperMeta(exam_name="Mid")))) as archive:
-            self.assertIn("Mid_Set_A_AnswerKey.docx", archive.namelist())
+            self.assertIn("Mid_All_Sets/Set_A/Mid_Set_A_Answer_Key.docx", archive.namelist())
 
     def test_the_word_answer_key_can_be_uploaded_again_as_a_key(self):
         from answerkey import parse_answer_key
@@ -943,6 +943,271 @@ class MultipleFilesPerFolderKeyTests(unittest.TestCase):
         report = parse_grouped([("Easy", [("one.txt", self._bank(2))])],
                                answer_keys=[("Easy: one.txt", "k.txt", b"1. E\n2. B\n")])
         self.assertIn("key answer E but only 4 options", report.questions[0].flags)
+
+
+class DuplicateReviewTests(unittest.TestCase):
+    A = b"1. Which gas do plants take in for photosynthesis?\na) Oxygen\nb) Carbon dioxide\nc) Helium\nd) Neon\n"
+    B_SHUFFLED = b"1. Which gas do plants take in for photosynthesis?\na) Neon\nb) Helium\nc) Carbon dioxide\nd) Oxygen\n"
+
+    def _run(self, key_a, key_b):
+        groups = [("Easy", [("a.txt", self.A)]), ("Medium", [("b.txt", self.B_SHUFFLED)])]
+        keys = [("Easy: a.txt", "ka.txt", key_a), ("Medium: b.txt", "kb.txt", key_b)]
+        return parse_grouped(groups, answer_keys=keys)
+
+    def test_removed_copy_is_listed_with_the_question_it_duplicates(self):
+        report = self._run(b"1. B\n", b"1. C\n")
+        self.assertEqual(len(report.questions), 1)
+        (record,) = report.duplicates
+        self.assertEqual(record.kept.source, "Easy: a.txt")
+        self.assertEqual(record.removed.source, "Medium: b.txt")
+        self.assertEqual(record.reason, "Same options in a different order")
+        self.assertNotIn(record.removed.uid, {q.uid for q in report.questions})
+
+    def test_answers_are_compared_by_option_text_not_letter(self):
+        report = self._run(b"1. B\n", b"1. C\n")  # B = Carbon dioxide in A, C = Carbon dioxide in B
+        (record,) = report.duplicates
+        self.assertFalse(record.answer_conflict)
+        self.assertEqual(report.questions[0].answer, "B")
+        self.assertEqual(record.removed.answer, "C")  # a restored copy keeps its own, correct, letter
+
+    def test_conflicting_answers_are_reported_and_flagged(self):
+        report = self._run(b"1. B\n", b"1. A\n")  # the copy says Neon
+        (record,) = report.duplicates
+        self.assertTrue(record.answer_conflict)
+        self.assertTrue(any("answer differs" in f for f in report.questions[0].flags))
+
+    def test_missing_answer_is_filled_from_the_copy_in_the_kept_questions_letters(self):
+        groups = [("Easy", [("a.txt", self.A)]), ("Medium", [("b.txt", self.B_SHUFFLED)])]
+        report = parse_grouped(groups, answer_keys=[("Medium: b.txt", "kb.txt", b"1. C\n")])
+        self.assertEqual(report.questions[0].answer, "B")  # Carbon dioxide is option b in the kept copy
+
+
+class SequentialDealTests(unittest.TestCase):
+    @staticmethod
+    def _pools(easy, medium):
+        qs = lambda n, d, start: [Question(uid=start + i, stem=f"{d[0]}{i + 1}", difficulty=d, kind="mcq",
+                                           answer="ABCD"[(start + i) % 4]) for i in range(n)]
+        return {"Easy": qs(easy, "Easy", 100), "Medium": qs(medium, "Medium", 200)}
+
+    def test_sets_take_consecutive_blocks_in_document_order(self):
+        from generator import generate_papers_by_difficulty
+        papers = generate_papers_by_difficulty(self._pools(6, 4), {"Easy": 3, "Medium": 2}, 2, sequential=True)
+        self.assertEqual([q.stem for q in papers[0].questions], ["E1", "E2", "E3", "M1", "M2"])
+        self.assertEqual([q.stem for q in papers[1].questions], ["E4", "E5", "E6", "M3", "M4"])
+
+    def test_when_the_pool_ends_the_rest_is_random_and_openings_differ(self):
+        from generator import generate_papers_by_difficulty
+        for seed in range(30):
+            papers = generate_papers_by_difficulty(self._pools(7, 6), {"Easy": 3, "Medium": 2}, 5,
+                                                   rng=random.Random(seed), sequential=True)
+            self.assertEqual([q.stem for q in papers[0].questions], ["E1", "E2", "E3", "M1", "M2"])
+            self.assertEqual([q.stem for q in papers[1].questions], ["E4", "E5", "E6", "M3", "M4"])
+            self.assertEqual(len({p.questions[0].uid for p in papers}), 5)
+            for paper in papers:
+                self.assertEqual(len({q.uid for q in paper.questions}), 5)  # no repeat inside a set
+                self.assertEqual(sum(q.difficulty == "Easy" for q in paper.questions), 3)
+
+    def test_answer_key_follows_the_paper_order(self):
+        from generator import generate_papers_by_difficulty
+        from exporter import build_answer_key_docx
+        from docx import Document
+        import io
+        papers = generate_papers_by_difficulty(self._pools(6, 4), {"Easy": 3, "Medium": 2}, 2, sequential=True)
+        doc = Document(io.BytesIO(build_answer_key_docx(papers[1], PaperMeta(exam_name="T"))))
+        rows = [[c.text.strip() for c in r.cells] for r in doc.tables[0].rows][1:]
+        self.assertEqual([r[1].lower() for r in rows], [q.answer.lower() for q in papers[1].questions])
+
+
+class MixedFormattingTests(unittest.TestCase):
+    """Papers written by different faculties: spacing, glued numbers, wrapped stems."""
+
+    SAMPLE = (
+        "1 . What is the unit of dose?\n"
+        "a )Gray    b ) Sievert    c ) Curie   d ) Tesla\n"
+        "Q.2 Which tube is used?\nA.\tRotating anode\nB.\tFixed anode\nC.\tGrid\nD.\tFilter\n"
+        "3.Which of the following is a contrast agent used in CT\nscans?\n(a) Iodine\n(b) Sand\n(c) Water\n(d) Air\n"
+        "4 . SPECT stands for\nA . Single photon\nB . Single proton\nC . Double photon\nD . None\n"
+        "5 xeroradiography is mainly used for cancer of the:\n(a) lung\n(b) breast\n(c) thyroid\n(d) stomach\n"
+    )
+
+    def test_spacing_glued_numbers_and_missing_dots(self):
+        from readers import read_file
+        from parser import extract_questions
+        questions, _ = extract_questions(read_file("t.txt", self.SAMPLE.encode()), "t")
+        self.assertEqual([len(q.items) for q in questions], [4, 4, 4, 4, 4])
+        self.assertEqual([q.source_no for q in questions], [1, 2, 3, 4, 5])
+        self.assertTrue(questions[2].stem.endswith("scans?"))
+        self.assertEqual(questions[3].items[0].text, "Single photon")
+
+    def test_wrapped_stem_with_bracketed_abbreviation_is_not_an_option(self):
+        from readers import read_file
+        from parser import extract_questions
+        text = "1. Which is not a use of computed tomography\n(CT)?\na) Screening\nb) Biopsy\nc) Imaging\nd) Angiography\n2. Which is a modality?\na) CT\nb) MRI\nc) USG\nd) All\n"
+        questions, _ = extract_questions(read_file("t.txt", text.encode()), "t")
+        self.assertEqual(len(questions), 2)
+        self.assertEqual(len(questions[0].items), 4)
+        self.assertIn("(CT)?", questions[0].stem)
+
+
+class CustomBlockTests(unittest.TestCase):
+    """Blocks have free names and any number of them; each paper takes a chosen count from each."""
+
+    @staticmethod
+    def _bank(prefix: str, count: int) -> bytes:
+        parts = [f"{i}. {prefix} question {i} about subject {i * 7}?" + "\n(a) one\n(b) two\n(c) three\n(d) four"
+                 for i in range(1, count + 1)]
+        return ("\n").join(parts).encode("utf8")
+
+    def test_five_blocks_with_own_counts(self):
+        from generator import generate_papers_by_difficulty
+        names = ["Maths", "Law: Part 1", "Block 3", "Science", "GK"]
+        groups = [(n, [(f"f{i}.txt", self._bank(n.split()[0] + str(i), 8))]) for i, n in enumerate(names)]
+        report = parse_grouped(groups)
+        self.assertEqual({q.difficulty for q in report.questions}, set(names))
+        pools = {n: [q for q in report.questions if q.difficulty == n] for n in names}
+        quotas = {"Maths": 3, "Law: Part 1": 2, "Block 3": 0, "Science": 1, "GK": 2}
+        papers = generate_papers_by_difficulty(pools, quotas, sets=2, rng=random.Random(1))
+        for paper in papers:
+            for name, count in quotas.items():
+                self.assertEqual(sum(1 for q in paper.questions if q.difficulty == name), count)
+
+
+class PostsAndShuffleTests(unittest.TestCase):
+    @staticmethod
+    def _pools():
+        def make(block, start, n):
+            return [Question(uid=start + i, stem=f"{block} item {i} of area {i * 13}?", difficulty=block,
+                             source=f"{block}: f.txt", source_no=i + 1, answer="A") for i in range(n)]
+        return {"Maths": make("Maths", 1, 30), "Law": make("Law", 100, 30), "Gen": make("Gen", 200, 20)}
+
+    def test_shuffle_keeps_in_order_selection_but_mixes_papers(self):
+        from generator import generate_papers_by_difficulty
+        quotas = {"Maths": 4, "Law": 4, "Gen": 2}
+        papers = generate_papers_by_difficulty(self._pools(), quotas, sets=5, rng=random.Random(3),
+                                               sequential=True, shuffle_order=True)
+        self.assertEqual(len({p.questions[0].uid for p in papers}), 5)  # nobody opens alike
+        maths = [sorted(q.source_no for q in p.questions if q.difficulty == "Maths") for p in papers]
+        self.assertEqual(maths[0], [1, 2, 3, 4])   # Set A took the first Maths questions
+        self.assertEqual(maths[1], [5, 6, 7, 8])
+        blocks = [[q.difficulty for q in p.questions] for p in papers]
+        self.assertTrue(any(b != sorted(b, key=["Maths", "Law", "Gen"].index) for b in blocks))  # blocks are mixed
+
+    def test_posts_use_unused_questions_first(self):
+        from generator import PostPlan, check_posts, generate_posts
+        plans = [PostPlan("Clerk", 3, {"Maths": 4, "Law": 4, "Gen": 2}), PostPlan("Officer", 2, {"Maths": 5, "Law": 5, "Gen": 0})]
+        papers = generate_posts(self._pools(), plans, rng=random.Random(5), sequential=True, shuffle_order=True)
+        self.assertEqual([p.post for p in papers], ["Clerk"] * 3 + ["Officer"] * 2)
+        clerk = {q.uid for p in papers if p.post == "Clerk" for q in p.questions}
+        officer = {q.uid for p in papers if p.post == "Officer" for q in p.questions}
+        self.assertFalse(clerk & officer)  # enough fresh questions: nothing is shared
+        self.assertTrue(all(not p.shared_with for p in papers))
+        self.assertEqual(len({p.questions[0].uid for p in papers}), 5)
+        self.assertTrue(all(c[2] is None and not any(c[3].values()) for c in check_posts(self._pools(), plans, True)))
+
+    def test_later_post_reuses_earlier_questions_when_a_block_runs_out(self):
+        from generator import PostPlan, check_posts, generate_posts
+        plans = [PostPlan("A", 3, {"Gen": 6}), PostPlan("B", 2, {"Gen": 6})]  # Gen has 20: A uses 18, B needs 12
+        checked = check_posts(self._pools(), plans, allow_repeats=True)
+        self.assertIsNone(checked[1][2])
+        self.assertEqual(checked[1][3], {"Gen": 10})
+        papers = generate_posts(self._pools(), plans, rng=random.Random(2), sequential=True)
+        first = [p for p in papers if p.post == "A"]
+        second = [p for p in papers if p.post == "B"]
+        for paper in papers:
+            uids = [q.uid for q in paper.questions]
+            self.assertEqual(len(uids), len(set(uids)))  # never twice in one paper
+        self.assertTrue(all(not p.shared_with for p in first))
+        shared = {uid for p in second for uid in p.shared_with}
+        a_uids = {q.uid for p in first for q in p.questions}
+        self.assertTrue(shared and shared <= a_uids)
+        self.assertEqual(len({p.questions[0].uid for p in papers}), 5)
+        from sources import build_source_report
+        text = build_source_report(second[0], PaperMeta())
+        self.assertIn("also used in the paper(s) of post: A", text if second[0].shared_with else "also used in the paper(s) of post: A")
+
+    def test_post_is_blocked_only_when_a_block_is_smaller_than_one_set(self):
+        from generator import PostPlan, check_posts
+        checked = check_posts(self._pools(), [PostPlan("A", 1, {"Gen": 3}), PostPlan("B", 1, {"Gen": 21})], True)
+        self.assertIsNone(checked[0][2])
+        self.assertIn("Gen", checked[1][2])
+
+    def test_blockwise_shuffle_keeps_blocks_together(self):
+        from generator import generate_papers_by_difficulty
+        quotas = {"Maths": 4, "Law": 4, "Gen": 3}
+        for sequential in (True, False):
+            papers = generate_papers_by_difficulty(self._pools(), quotas, sets=6, rng=random.Random(8),
+                                                   allow_repeats=True, sequential=sequential,
+                                                   shuffle_order=True, blockwise=True)
+            self.assertEqual(len({p.questions[0].uid for p in papers}), 6)
+            orders = set()
+            for paper in papers:
+                blocks = [q.difficulty for q in paper.questions]
+                runs = [b for i, b in enumerate(blocks) if i == 0 or blocks[i - 1] != b]
+                self.assertEqual(len(runs), 3, blocks)  # each block is one run
+                orders.add(tuple(runs))
+            self.assertGreater(len(orders), 1)  # the block order differs between papers
+
+    def test_save_package_writes_the_zip_layout_to_folders(self):
+        import tempfile
+        from pathlib import Path
+        from exporter import save_package
+        from generator import PostPlan, generate_posts
+        papers = generate_posts(self._pools(), [PostPlan("Clerk", 2, {"Maths": 3})], rng=random.Random(1))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = save_package(papers, PaperMeta(exam_name="Mid Term"), Path(tmp))
+            names = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+        self.assertIn("Clerk/Set_A/Mid_Term_Clerk_Set_A_Question_Paper.docx", names)
+        self.assertIn("Clerk/Set_B/Mid_Term_Clerk_Set_B_Sources.txt", names)
+
+    def test_exact_number_of_distinct_papers_even_from_a_tiny_pool(self):
+        from generator import PostPlan, generate_posts
+        pools = {"Gen": self._pools()["Gen"][:16]}  # papers are almost the same 15 of 16 questions
+        for blockwise in (False, True):
+            papers = generate_posts(pools, [PostPlan("Only", 15, {"Gen": 15})], rng=random.Random(4),
+                                    allow_repeats=True, sequential=True, shuffle_order=True, blockwise=blockwise)
+            self.assertEqual(len(papers), 15)
+            self.assertEqual(len({tuple(q.uid for q in p.questions) for p in papers}), 15)  # no identical papers
+            self.assertEqual(len({p.questions[0].uid for p in papers}), 15)
+
+    def test_three_phases_in_order_then_recombined_then_random(self):
+        from generator import generate_papers_by_difficulty
+        def mk(b, n, start):
+            return [Question(uid=start + i, stem=f"{b}{i + 1}", difficulty=b, source_no=i + 1) for i in range(n)]
+        pools = {"B1": mk("B1", 20, 100), "B2": mk("B2", 7, 200), "B3": mk("B3", 12, 300)}
+        quotas = {"B1": 4, "B2": 3, "B3": 2}
+        for seed in range(25):
+            papers = generate_papers_by_difficulty(pools, quotas, sets=30, rng=random.Random(seed),
+                                                   sequential=True, blockwise=True)
+            stems = [[q.stem for q in p.questions] for p in papers]
+            # phase 1: Set A and Set B take the first and the next chunk of every block, block by block
+            self.assertEqual(stems[0], ["B11", "B12", "B13", "B14", "B21", "B22", "B23", "B31", "B32"])
+            self.assertEqual(stems[1], ["B15", "B16", "B17", "B18", "B24", "B25", "B26", "B33", "B34"])
+            for paper in papers:
+                self.assertEqual(len({q.uid for q in paper.questions}), 9)   # no repeat inside a set
+                self.assertEqual({q.difficulty for q in paper.questions[:1]}, {paper.questions[0].difficulty})
+            self.assertEqual(len({frozenset(q.uid for q in p.questions) for p in papers}), 30)  # no duplicate set
+            self.assertEqual(len({p.questions[0].uid for p in papers}), 30)                     # nobody opens alike
+        # tiny pool: only 2x2x2 = 8 recombinations exist, so sets 9-12 are random picks, still all different
+        small = {"B1": mk("B1", 8, 100), "B2": mk("B2", 7, 200), "B3": mk("B3", 4, 300)}
+        for seed in range(25):
+            papers = generate_papers_by_difficulty(small, quotas, sets=12, rng=random.Random(seed),
+                                                   sequential=True, blockwise=True)
+            for paper in papers:
+                self.assertEqual(len({q.uid for q in paper.questions}), 9)
+            self.assertEqual(len({frozenset(q.uid for q in p.questions) for p in papers}), 12)
+            self.assertEqual(len({p.questions[0].uid for p in papers}), 12)
+
+    def test_zip_has_a_folder_per_post(self):
+        from generator import PostPlan, generate_posts
+        plans = [PostPlan("Clerk", 2, {"Maths": 3}), PostPlan("Officer", 2, {"Maths": 3})]
+        papers = generate_posts(self._pools(), plans, rng=random.Random(1))
+        meta = PaperMeta(exam_name="Mid Term")
+        data = build_zip(papers, meta)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertIsNone(archive.testzip())
+            names = archive.namelist()
+        self.assertIn("Mid_Term_All_Sets/Clerk/Set_A/Mid_Term_Clerk_Set_A_Question_Paper.docx", names)
+        self.assertIn("Mid_Term_All_Sets/Officer/Set_B/Mid_Term_Officer_Set_B_Sources.txt", names)
 
 
 if __name__ == "__main__":

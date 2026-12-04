@@ -5,9 +5,9 @@ Run with::
     streamlit run app.py
 
 Workflow:
-    1. Upload question banks into three folders: Easy, Medium and Hard.
+    1. Upload question banks in blocks: each block holds one or more question documents and their answer key(s).
     2. Review the extracted, de-duplicated question pool and exclude any misparsed items.
-    3. Configure the number of sets, questions per set, the difficulty split and the exam header.
+    3. Configure the posts (sets and questions per set for each), how many come from each block and the exam header.
     4. Generate disjoint, randomly ordered papers and download them as .docx or .zip.
 
 Streamlit reruns this script on every interaction, so all expensive results
@@ -16,8 +16,10 @@ Streamlit reruns this script on every interaction, so all expensive results
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import html
+import os
 from typing import Dict, List, Optional, Set
 
 import pandas as pd
@@ -31,24 +33,24 @@ from exporter import (
     build_sources_txt,
     build_zip,
     paper_filename,
+    desktop_dir,
+    save_package,
     sources_filename,
     zip_filename,
 )
 from generator import (
     GenerationError,
-    check_split_capacity,
-    generate_papers_by_difficulty,
+    PostPlan,
+    check_posts,
+    generate_posts,
     most_common_option_count,
-    openings_error_message,
     option_problem,
-    split_error_message,
 )
 from models import Paper, PaperMeta, ParseReport, Question
-from parser import DIFFICULTY_LEVELS, parse_grouped
+from parser import parse_grouped
 from readers import SUPPORTED_EXTENSIONS
 
-# Default difficulty split, matching the sample paper's 25 questions per set.
-DEFAULT_SPLIT = {"Easy": 10, "Medium": 10, "Hard": 5}
+SAVE_FOLDER = "Question Papers"  # inside the Desktop
 
 # --------------------------------------------------------------------------- #
 # Page setup and styling                                                      #
@@ -133,11 +135,17 @@ _STATE_DEFAULTS = {
     "upload_sig": None,      # signature of the files that were last parsed
     "report": None,          # ParseReport from the last extraction
     "excluded": None,        # set of question uids excluded by the user
+    "restored": None,        # uids of removed duplicates the user chose to keep after all
     "audit_version": 0,      # bumped to reset the audit table editor
     "papers": None,          # dict with generated papers and export bytes
+    "blocks": [1],           # ids of the upload blocks, in order
+    "next_block": 2,         # id for the next block that is added
+    "block_names": None,     # names of the blocks that were extracted, in order
+    "posts": [1],            # ids of the exam posts to make papers for, in order
+    "next_post": 2,          # id for the next post that is added
 }
 for _key, _value in _STATE_DEFAULTS.items():
-    st.session_state.setdefault(_key, _value)
+    st.session_state.setdefault(_key, list(_value) if isinstance(_value, list) else _value)
 st.session_state.setdefault("uploader_version", 0)
 
 
@@ -147,7 +155,7 @@ def _reset_all() -> None:
     Runs as a button callback, i.e. before the script reruns, so widget state can be changed.
     """
     for key, value in _STATE_DEFAULTS.items():
-        st.session_state[key] = value
+        st.session_state[key] = list(value) if isinstance(value, list) else value
     st.session_state.uploader_version += 1
 
 
@@ -166,8 +174,8 @@ def _files_signature(groups, keys=()) -> tuple:
     """Cheap signature of all uploaded files; changes when any file is added or removed."""
     return (
         tuple(
-            (difficulty, tuple((getattr(f, "file_id", None) or f.name, f.size) for f in files))
-            for difficulty, files in groups
+            (block, tuple((getattr(f, "file_id", None) or f.name, f.size) for f in files))
+            for block, files in groups
         ),
         tuple((target, f.name, f.size) for target, f in keys),
     )
@@ -175,6 +183,21 @@ def _files_signature(groups, keys=()) -> tuple:
 
 def _excluded() -> Set[int]:
     return st.session_state.excluded or set()
+
+
+def _duplicates(report: ParseReport) -> list:
+    """The removed-duplicate records; empty for a report made before they were recorded (stale session)."""
+    return getattr(report, "duplicates", None) or []
+
+
+def _restored() -> Set[int]:
+    return st.session_state.restored or set()
+
+
+def _all_questions(report: ParseReport) -> List[Question]:
+    """The pool plus the removed duplicates the user ticked "Keep" for."""
+    restored = _restored()
+    return report.questions + [r.removed for r in _duplicates(report) if r.removed.uid in restored]
 
 
 def _bulk_set_excluded(uids: Set[int]) -> None:
@@ -198,7 +221,7 @@ def _option_problems(report: Optional[ParseReport]) -> Dict[int, str]:
     required = _required_options()
     if report is None or required is None:
         return {}
-    return {q.uid: problem for q in report.questions if (problem := option_problem(q, required))}
+    return {q.uid: problem for q in _all_questions(report) if (problem := option_problem(q, required))}
 
 
 def _active_pool(report: Optional[ParseReport]) -> List[Question]:
@@ -206,11 +229,25 @@ def _active_pool(report: Optional[ParseReport]) -> List[Question]:
         return []
     excluded = _excluded()
     blocked = _option_problems(report)
-    return [q for q in report.questions if q.uid not in excluded and q.uid not in blocked]
+    restored = _restored()
+    taken_back = {}  # kept uid -> origins of its copies that were restored (no longer "removed")
+    for record in _duplicates(report):
+        if record.removed.uid in restored:
+            taken_back.setdefault(record.kept.uid, []).append(record.removed)
+    pool = []
+    for q in _all_questions(report):
+        if q.uid in excluded or q.uid in blocked:
+            continue
+        if q.uid in taken_back:  # the source report must not call a restored copy "removed"
+            gone = {f"{r.source}, question {r.source_no}" if r.source_no else r.source for r in taken_back[q.uid]}
+            q = dataclasses.replace(q, also_in=[o for o in q.also_in if o not in gone])
+        pool.append(q)
+    return pool
 
 
-def _pools_by_difficulty(active: List[Question]) -> Dict[str, List[Question]]:
-    pools: Dict[str, List[Question]] = {level: [] for level in DIFFICULTY_LEVELS}
+def _pools_by_block(active: List[Question]) -> Dict[str, List[Question]]:
+    """Active questions grouped by the block they came from (blocks in upload order, empty ones too)."""
+    pools: Dict[str, List[Question]] = {name: [] for name in (st.session_state.block_names or [])}
     for question in active:
         pools.setdefault(question.difficulty, []).append(question)
     return pools
@@ -241,10 +278,10 @@ def _render_sidebar() -> None:
     with st.sidebar:
         st.markdown("### How it works")
         st.markdown(
-            "1. **Upload** question banks into the **Easy**, **Medium** and **Hard** folders.\n"
-            "   Optionally add an **answer key** for a question bank.\n"
+            "1. **Upload** question banks in **blocks**: each block holds one or more question documents "
+            "and their **answer key**. Add as many blocks as you need.\n"
             "2. **Audit** the pool, untick anything misparsed and choose 4 or 5 options per question.\n"
-            "3. **Configure** sets, questions per set and how many come from each difficulty.\n"
+            "3. **Configure** sets, questions per set and how many come from each block.\n"
             "4. **Export** each set as a Word file with its answer key and source list, or everything as a ZIP."
         )
         st.caption("Supported: " + ", ".join(SUPPORTED_EXTENSIONS))
@@ -256,7 +293,7 @@ def _render_sidebar() -> None:
                 "- Instructions such as *Answer all questions* or *Time: 3 hours*\n"
                 "- Mark annotations such as *[5 marks]* and CO/BTL tags\n"
                 "- Separator and stamp lines such as *====SET-3====Submitted on 04.11.2024====*\n"
-                "- Duplicate and near-duplicate questions (≥ 92% similar), across all folders\n"
+                "- Duplicate and near-duplicate questions (≥ 92% similar), across all blocks\n"
                 "- Original numbering (papers are renumbered from 1)"
             )
 
@@ -268,76 +305,118 @@ def _render_sidebar() -> None:
 # --------------------------------------------------------------------------- #
 # Step 1 - Upload and parse                                                   #
 # --------------------------------------------------------------------------- #
-def _step_upload() -> None:
-    st.markdown("#### 1 · Upload question banks by difficulty")
-    st.caption("Put each question bank in the folder that matches its difficulty. "
-               "Several files can go in one folder.")
+def _add_block() -> None:
+    """Button callback: add an empty block."""
+    st.session_state.blocks = st.session_state.blocks + [st.session_state.next_block]
+    st.session_state.next_block += 1
 
-    columns = st.columns(len(DIFFICULTY_LEVELS))
-    groups = []
-    for column, level in zip(columns, DIFFICULTY_LEVELS):
-        with column:
-            files = st.file_uploader(
-                f"📁 {level}",
-                type=[ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS],
-                accept_multiple_files=True,
-                key=f"upl_{level}_{st.session_state.uploader_version}",
-            )
-        groups.append((level, files or []))
+
+def _remove_block(block_id: int) -> None:
+    """Button callback: drop a block (its widgets disappear with it)."""
+    st.session_state.blocks = [b for b in st.session_state.blocks if b != block_id]
+
+
+def _block_names(ids: List[int]) -> Dict[int, str]:
+    """The name typed for each block, made safe and unique (it becomes part of every file label)."""
+    names: Dict[int, str] = {}
+    used: Set[str] = set()
+    for position, block_id in enumerate(ids, start=1):
+        typed = st.session_state.get(f"blk_name_{st.session_state.uploader_version}_{block_id}", "")
+        name = " ".join(typed.replace(":", "-").split()) or f"Block {position}"
+        candidate, count = name, 1
+        while candidate.lower() in used:
+            count += 1
+            candidate = f"{name} ({count})"
+        used.add(candidate.lower())
+        names[block_id] = candidate
+    return names
+
+
+def _step_upload() -> None:
+    st.markdown("#### 1 · Upload question banks in blocks")
+    st.caption("A block holds one or more question documents and their answer key(s). Add as many blocks as you "
+               "need (for example one per subject, level or source). In step 3 you choose how many questions "
+               "every paper takes from each block.")
+
+    version = st.session_state.uploader_version
+    ids: List[int] = list(st.session_state.blocks)
+    names = _block_names(ids)  # read from the widgets of the previous run, so the layout below can use them
+    types = [ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS]
+
+    groups = []        # (block name, [uploaded files]) for blocks that have files
+    named_groups = []  # (block name, [(unique file name, uploaded file)])
+    key_pairs = []     # (bank label, key file)
+    bank_labels: List[str] = []
+    for position, block_id in enumerate(ids, start=1):
+        with st.container(border=True):
+            head, remove = st.columns([5, 1], vertical_alignment="bottom")
+            head.text_input("Block name", value=f"Block {position}", key=f"blk_name_{version}_{block_id}")
+            remove.button("🗑 Remove", key=f"blk_del_{block_id}", width="stretch", disabled=len(ids) == 1,
+                          on_click=_remove_block, args=(block_id,), help="Remove this block and its files")
+            name = names[block_id]
+            left, right = st.columns(2)
+            files = list(left.file_uploader(
+                "📁 Question document(s)", type=types, accept_multiple_files=True,
+                key=f"upl_{version}_{block_id}",
+            ) or [])
+            key_files = list(right.file_uploader(
+                "🔑 Answer key(s)", type=["txt", "csv", "xlsx", "docx", "pdf"], accept_multiple_files=True,
+                key=f"upl_keys_{version}_{block_id}",
+                help="Lines like `1. B` or `1-B 2-C`, or a table of question number and answer. Answers printed "
+                     "inside a bank (`Correct Option - 2`) are read automatically.",
+            ) or [])
+            pairs = list(zip(_unique_names(files), files))
+            labels = [f"{name}: {file_name}" for file_name, _ in pairs]
+            if files:
+                groups.append((name, files))
+                named_groups.append((name, pairs))
+                bank_labels += labels
+            if key_files and not files:
+                st.warning("This block has an answer key but no question document.")
+            elif key_files:
+                guesses = guess_key_targets([f.name for f in key_files], labels)
+                banks_id = hashlib.md5("|".join(labels).encode("utf8")).hexdigest()[:8]  # new guesses when files change
+                for index, key_file in enumerate(key_files):
+                    if len(labels) == 1:
+                        target = labels[0]
+                    else:
+                        target = st.selectbox(
+                            f"🔑 {key_file.name} is the answer key of",
+                            labels,
+                            index=guesses[index],
+                            key=f"key_target_{version}_{block_id}_{banks_id}_{index}_{key_file.name}",
+                        )
+                    key_pairs.append((target, key_file))
+
+    st.button("➕ Add block", on_click=_add_block, help="Add another block for more question documents")
 
     all_files = [f for _, files in groups for f in files]
     if not all_files:
-        st.info("Upload at least one question bank to begin.")
+        st.info("Upload at least one question document to begin.")
         return
 
-    # Every folder can hold several files, so each file gets a unique label ("Easy: name.docx").
-    named_groups = [(level, list(zip(_unique_names(files), files))) for level, files in groups]
-    bank_labels = [f"{level}: {name}" for level, pairs in named_groups for name, _ in pairs]
-
-    # Answer keys: one per question bank, each assigned to the bank it belongs to.
-    key_pairs = []
-    with st.expander("🔑 Answer keys (one for every question file)", expanded=True):
-        st.caption("Upload the answer key of every question file, in any folder. Each key is matched to its "
-                   "file by name (you can change the choice), and each answer goes to the question with the "
-                   "same number in that file. Keys can be lines like `1. B` or `1-B 2-C`, or a table of "
-                   "question number and answer; headings are ignored. Answers printed inside a bank "
-                   "(`Correct Option - 2`) are read automatically.")
-        key_files = st.file_uploader(
-            "Answer key file(s)",
-            type=["txt", "csv", "xlsx", "docx", "pdf"],
-            accept_multiple_files=True,
-            key=f"upl_keys_{st.session_state.uploader_version}",
+    # One row per question file: which key it will get.
+    by_bank: Dict[str, List[str]] = {}
+    for target, key_file in key_pairs:
+        by_bank.setdefault(target, []).append(key_file.name)
+    with st.expander("Overview: question files and answer keys", expanded=True):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"Block": label.split(": ", 1)[0], "Question file": label.split(": ", 1)[1],
+                     "Answer key": ", ".join(by_bank.get(label, [])) or "— none yet —"}
+                    for label in bank_labels
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
         )
-        key_files = list(key_files or [])
-        guesses = guess_key_targets([f.name for f in key_files], bank_labels)
-        banks_id = hashlib.md5("|".join(bank_labels).encode("utf8")).hexdigest()[:8]  # new guesses when banks change
-        for index, key_file in enumerate(key_files):
-            target = st.selectbox(
-                f"🔑 {key_file.name} is the answer key of",
-                bank_labels,
-                index=guesses[index],
-                key=f"key_target_{st.session_state.uploader_version}_{banks_id}_{index}_{key_file.name}",
-            )
-            key_pairs.append((target, key_file))
-
-        # One row per question file: which key it will get.
-        by_bank: Dict[str, List[str]] = {}
-        for target, key_file in key_pairs:
-            by_bank.setdefault(target, []).append(key_file.name)
-        overview = pd.DataFrame(
-            [
-                {"Folder": label.split(": ", 1)[0], "Question file": label.split(": ", 1)[1],
-                 "Answer key": ", ".join(by_bank.get(label, [])) or "— none yet —"}
-                for label in bank_labels
-            ]
-        )
-        st.dataframe(overview, hide_index=True, width="stretch")
     st.session_state.has_keys = bool(key_pairs)
-    doubled = {label: names for label, names in by_bank.items() if len(names) > 1}
+    doubled = {label: names_ for label, names_ in by_bank.items() if len(names_) > 1}
     unkeyed = [label for label in bank_labels if label not in by_bank]
     if doubled:
         st.error("Two keys are assigned to the same question file: "
-                 + "; ".join(f"`{label}` ← {', '.join(names)}" for label, names in doubled.items())
+                 + "; ".join(f"`{label}` ← {', '.join(names_)}" for label, names_ in doubled.items())
                  + ". Give each key its own question file.")
     if unkeyed:
         st.warning(
@@ -350,7 +429,7 @@ def _step_upload() -> None:
     signature = _files_signature(groups, key_pairs)
     stale = st.session_state.report is not None and signature != st.session_state.upload_sig
 
-    counts = ", ".join(f"{level}: {len(files)}" for level, files in groups)
+    counts = ", ".join(f"{name}: {len(files)}" for name, files in groups)
     total_kb = sum(f.size for f in all_files) / 1024
     st.caption(f"{len(all_files)} file(s) selected ({counts}) · {total_kb:,.1f} KB")
 
@@ -362,7 +441,7 @@ def _step_upload() -> None:
 
     if st.button("Extract questions", type="primary", disabled=bool(doubled)):
         prepared = [
-            (level, [(name, f.getvalue()) for name, f in pairs]) for level, pairs in named_groups
+            (name, [(file_name, f.getvalue()) for file_name, f in pairs]) for name, pairs in named_groups
         ]
         keys = [(target, f.name, f.getvalue()) for target, f in key_pairs]
         with st.status("Reading question banks…", expanded=True) as status:
@@ -385,9 +464,11 @@ def _step_upload() -> None:
             )
 
         st.session_state.report = report
+        st.session_state.block_names = [name for name, _ in named_groups]
         st.session_state.cfg_options = f"{most_common_option_count(report.questions)} options"
         st.session_state.upload_sig = signature
         st.session_state.excluded = set()
+        st.session_state.restored = set()
         st.session_state.audit_version += 1
         st.session_state.papers = None
         st.rerun()
@@ -398,6 +479,71 @@ def _step_upload() -> None:
 # --------------------------------------------------------------------------- #
 def _type_label(kind: str) -> str:
     return {"mcq": "MCQ", "subparts": "Sub-parts"}.get(kind, "Descriptive")
+
+
+def _duplicates_review(report: ParseReport) -> None:
+    """Show every removed duplicate beside the question it copies, with a Keep tick for each."""
+    if not _duplicates(report):
+        return
+    restored = _restored()
+    conflicts = sum(1 for r in _duplicates(report) if r.answer_conflict)
+    with st.expander(f"Removed duplicates ({len(_duplicates(report))}): tick Keep to bring one back",
+                     expanded=bool(conflicts)):
+        st.caption(
+            "Each row is a question that was left out because it matches the question named in "
+            "'Duplicate of'. Answers are compared by option text, so a copy with shuffled options is "
+            "still checked correctly. A ticked copy joins the pool with its own answer."
+        )
+        if conflicts:
+            st.warning(f"{conflicts} pair(s) have different answers. Check the answer keys of both files.")
+
+        def where(q: Question) -> str:
+            return f"{q.source}" + (f", Q{q.source_no}" if q.source_no else "")
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "Keep": r.removed.uid in restored,
+                    "ID": r.removed.uid,
+                    "Removed question": r.removed.display_text,
+                    "From": where(r.removed),
+                    "Answer": r.removed.answer or "",
+                    "Duplicate of": r.kept.display_text,
+                    "Kept ID": r.kept.uid,
+                    "Kept from": where(r.kept),
+                    "Kept answer": r.kept.answer or "",
+                    "Why": f"{r.reason} ({r.similarity}%)",
+                    "Answer check": ("⚠ " if r.answer_conflict else "") + r.answer_note,
+                }
+                for r in _duplicates(report)
+            ]
+        )
+        edited = st.data_editor(
+            frame,
+            key=f"dup_editor_{st.session_state.audit_version}",
+            hide_index=True,
+            width="stretch",
+            height=min(420, 60 + 36 * len(frame)),
+            disabled=[c for c in frame.columns if c != "Keep"],
+            column_config={
+                "Keep": st.column_config.CheckboxColumn("Keep", width="small", help="Bring this copy back into the pool"),
+                "ID": st.column_config.NumberColumn("ID", width="small"),
+                "Removed question": st.column_config.TextColumn("Removed question", width="large"),
+                "From": st.column_config.TextColumn("From", width="medium"),
+                "Answer": st.column_config.TextColumn("Answer", width="small"),
+                "Duplicate of": st.column_config.TextColumn("Duplicate of", width="large"),
+                "Kept ID": st.column_config.NumberColumn("Kept ID", width="small"),
+                "Kept from": st.column_config.TextColumn("Kept from", width="medium"),
+                "Kept answer": st.column_config.TextColumn("Kept answer", width="small"),
+                "Why": st.column_config.TextColumn("Why", width="small"),
+                "Answer check": st.column_config.TextColumn("Answer check", width="medium"),
+            },
+        )
+        new_restored = set(edited.loc[edited["Keep"].astype(bool), "ID"].astype(int).tolist())
+        if new_restored != restored:
+            st.session_state.restored = new_restored
+            st.session_state.papers = None  # pool changed, previous papers are stale
+            st.rerun()
 
 
 def _step_audit() -> None:
@@ -486,7 +632,7 @@ def _step_audit() -> None:
             {
                 "Include": q.uid not in excluded and q.uid not in blocked,
                 "ID": q.uid,
-                "Difficulty": q.difficulty or "-",
+                "Block": q.difficulty or "-",
                 "Source": q.source,
                 "No.": q.source_no or None,
                 "Type": _type_label(q.kind),
@@ -505,11 +651,11 @@ def _step_audit() -> None:
         hide_index=True,
         width="stretch",
         height=420,
-        disabled=["ID", "Difficulty", "Source", "No.", "Type", "Options", "Answer", "Question", "Flags"],
+        disabled=["ID", "Block", "Source", "No.", "Type", "Options", "Answer", "Question", "Flags"],
         column_config={
             "Include": st.column_config.CheckboxColumn("Include", width="small"),
             "ID": st.column_config.NumberColumn("ID", width="small"),
-            "Difficulty": st.column_config.TextColumn("Difficulty", width="small"),
+            "Block": st.column_config.TextColumn("Block", width="small"),
             "Source": st.column_config.TextColumn("Source", width="medium"),
             "No.": st.column_config.NumberColumn("No.", width="small", help="Question number in its document"),
             "Type": st.column_config.TextColumn("Type", width="small"),
@@ -531,23 +677,52 @@ def _step_audit() -> None:
     col_b.button("Exclude flagged", width="stretch", disabled=not flagged,
                  on_click=_bulk_set_excluded, args=(flagged,))
 
+    _duplicates_review(report)
+
     active = _active_pool(report)
-    pools = _pools_by_difficulty(active)
+    pools = _pools_by_block(active)
     with metrics_slot:
-        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1, m2, m3 = st.columns(3)
         m1.metric("Pool Size", len(active), help="Unique questions currently included")
-        m2.metric("Easy", len(pools["Easy"]))
-        m3.metric("Medium", len(pools["Medium"]))
-        m4.metric("Hard", len(pools["Hard"]))
-        m5.metric("Duplicates removed", report.duplicates_removed,
-                  help="Repeats found across all folders and within them")
-        m6.metric("Answers known", sum(1 for q in active if q.answer),
+        m2.metric("Duplicates removed", report.duplicates_removed - len(_restored() & {r.removed.uid for r in _duplicates(report)}),
+                  help="Repeats found across all blocks and within them")
+        m3.metric("Answers known", sum(1 for q in active if q.answer),
                   help="Questions in the pool that have an answer, from an answer key or from the bank itself")
+        st.markdown(
+            "".join(f'<span class="qpm-badge">{html.escape(name)}: {len(items)}</span>' for name, items in pools.items()),
+            unsafe_allow_html=True,
+        )
 
 
 # --------------------------------------------------------------------------- #
 # Step 3 - Configure                                                          #
 # --------------------------------------------------------------------------- #
+def _add_post() -> None:
+    """Button callback: add another exam post."""
+    st.session_state.posts = st.session_state.posts + [st.session_state.next_post]
+    st.session_state.next_post += 1
+
+
+def _remove_post(post_id: int) -> None:
+    st.session_state.posts = [p for p in st.session_state.posts if p != post_id]
+    st.session_state.papers = None
+
+
+def _post_names(ids: List[int]) -> Dict[int, str]:
+    """The name typed for each post, made unique (it becomes a folder and part of the file names)."""
+    names: Dict[int, str] = {}
+    used: Set[str] = set()
+    for position, post_id in enumerate(ids, start=1):
+        name = " ".join(st.session_state.get(f"post_name_{post_id}", "").split()) or f"Post {position}"
+        candidate, count = name, 1
+        while candidate.lower() in used:
+            count += 1
+            candidate = f"{name} ({count})"
+        used.add(candidate.lower())
+        names[post_id] = candidate
+    return names
+
+
 def _step_configure(active: List[Question]) -> Optional[Dict]:
     st.markdown("#### 3 · Configure papers")
     if not active:
@@ -556,24 +731,41 @@ def _step_configure(active: List[Question]) -> Optional[Dict]:
 
     left, right = st.columns([1, 1])
     with left:
-        sets = int(st.number_input("Number of sets", min_value=1, max_value=500, value=4, step=1,
-                                   key="cfg_sets"))
-        per_set = int(st.number_input("Questions per set", min_value=1, max_value=2000, value=25,
-                                      step=1, key="cfg_per_set"))
         label_style = st.radio("Set identifiers", ["Set A, B, C…", "Set 1, 2, 3…"], horizontal=True,
                                key="cfg_labels")
-
-        st.markdown("**Questions per set from each difficulty**")
-        split_cols = st.columns(len(DIFFICULTY_LEVELS))
-        quotas: Dict[str, int] = {}
-        for column, level in zip(split_cols, DIFFICULTY_LEVELS):
-            with column:
-                quotas[level] = int(st.number_input(
-                    level, min_value=0, max_value=2000, value=DEFAULT_SPLIT[level], step=1,
-                    key=f"cfg_split_{level}",
-                ))
+        sequential = st.checkbox(
+            "Take questions in order: Set A gets the first questions, Set B the next, and so on",
+            value=True,
+            key="cfg_sequential",
+            help="Each block is read in document order (files in upload order). Set A takes the first questions "
+                 "of each block (laid out block by block), Set B the following ones. When a block runs out, the "
+                 "other blocks go on in order and the exhausted block's earlier groups are recombined and "
+                 "shuffled; when nothing new is left, questions are picked at random. A set never holds a "
+                 "question twice. Untick to pick every set at random.",
+        )
+        order_choices = ["Shuffle block by block (a block's questions stay together)", "Shuffle all questions"]
+        order = st.radio(
+            "How to arrange the sets made after a block runs out",
+            order_choices,
+            key="cfg_order",
+            help="The first sets always take the questions in order, block by block. Once a block has no new "
+                 "questions left, the sets are recombined from the blocks' earlier groups and shuffled: "
+                 "'block by block' keeps each block's questions together and mixes the order of the blocks and "
+                 "of the questions inside them; 'all questions' mixes everything. When nothing new is left the "
+                 "questions are picked at random. No question repeats inside a set, no two sets are the same "
+                 "and no two start with the same question. Random mode (unticked above) always shuffles.",
+        )
+        shuffle_order = False  # sets of unused questions stay in order; shuffling starts when a block runs out
+        blockwise = order == order_choices[0]
+        allow_repeats = st.checkbox(
+            "Allow questions to repeat across sets when the pool is small",
+            key="cfg_repeats",
+            help="Every set is still shuffled, never contains the same question twice, and no two sets start "
+                 "with the same question. Questions are only reused as much as the pool size forces. "
+                 "Always on when questions are taken in order.",
+        ) or sequential  # in order mode the pool running out always means random reuse
     with right:
-        with st.expander("Exam header (optional)", expanded=True):
+        with st.expander("Exam header (optional, shared by all posts)", expanded=True):
             meta = PaperMeta(
                 institution=st.text_input("Institution", value="HLL MANAGEMENT ACADEMY", key="meta_inst"),
                 exam_name=st.text_input("Exam / test name", key="meta_exam"),
@@ -584,35 +776,65 @@ def _step_configure(active: List[Question]) -> Optional[Dict]:
                 max_marks=st.text_input("Maximum marks", key="meta_marks", placeholder="e.g. 100"),
             )
 
-    allow_repeats = st.checkbox(
-        "Allow questions to repeat across sets when the pool is small",
-        key="cfg_repeats",
-        help="Every set is still shuffled, never contains the same question twice, and no two sets start "
-             "with the same question. Questions are only reused as much as the pool size forces.",
-    )
-    pools = _pools_by_difficulty(active)
-    capacities = check_split_capacity(pools, quotas, sets, allow_repeats)
-    required_total = sets * sum(quotas.values())
+    # Posts: each has its own number of sets, questions per set and questions from each block.
+    st.markdown("**Posts**")
+    st.caption("Make papers for one exam post, or for several: every post gets its own sets and its own "
+               "questions from the same pool. Unused questions are taken first, in the order listed here; when a block "
+               "has none left, a later post picks questions an earlier post used, at random (never twice in "
+               "one paper), and its sources file says so.")
+    block_names = list(st.session_state.block_names or _pools_by_block(active))
+    post_ids: List[int] = list(st.session_state.posts)
+    post_names = _post_names(post_ids)
+    posts: List[Dict] = []
+    for position, post_id in enumerate(post_ids, start=1):
+        with st.container(border=True):
+            head, remove = st.columns([5, 1], vertical_alignment="bottom")
+            head.text_input("Post name", value=f"Post {position}", key=f"post_name_{post_id}")
+            remove.button("🗑 Remove", key=f"post_del_{post_id}", width="stretch", disabled=len(post_ids) == 1,
+                          on_click=_remove_post, args=(post_id,), help="Remove this post")
+            c1, c2, c3 = st.columns([1, 1, 2])
+            sets = int(c1.number_input("Number of sets", min_value=1, max_value=500, value=4, step=1,
+                                       key=f"cfg_sets_{post_id}"))
+            per_set = int(c2.number_input("Questions per set", min_value=1, max_value=2000, value=25, step=1,
+                                          key=f"cfg_per_set_{post_id}"))
+            title = c3.text_input("Title on the paper (optional)", key=f"post_title_{post_id}",
+                                  placeholder="Leave empty to use the exam name")
+            st.markdown("Questions per set from each block")
+            share, extra = divmod(per_set, max(1, len(block_names)))  # default: an even split
+            split_cols = st.columns(min(len(block_names), 4) or 1)
+            quotas: Dict[str, int] = {}
+            for index, name in enumerate(block_names):
+                with split_cols[index % len(split_cols)]:
+                    quotas[name] = int(st.number_input(
+                        name, min_value=0, max_value=2000, value=share + (1 if index < extra else 0), step=1,
+                        key=f"cfg_split_{post_id}_{per_set}_{index}_{name}",
+                    ))
+        posts.append({"name": post_names[post_id], "sets": sets, "per_set": per_set,
+                      "quotas": quotas, "title": title.strip()})
+    st.button("➕ Add post", on_click=_add_post, help="Make papers for another exam post from the same pool")
+
+    several = len(posts) > 1
+    feasible = True
+    for post in posts:
+        split_total = sum(post["quotas"].values())
+        if split_total != post["per_set"]:
+            feasible = False
+            st.error(
+                f"⛔ {post['name'] + ': ' if several else ''}the blocks add up to {split_total} questions, but "
+                f"there are {post['per_set']} questions per set. Make the numbers of all blocks add up to "
+                f"{post['per_set']}."
+            )
+        if split_total < 1:
+            feasible = False
+
+    pools = _pools_by_block(active)
+    checked = generator_check_posts(pools, posts, allow_repeats)
+    papers_total = sum(post["sets"] for post in posts)
     m1, m2, m3 = st.columns(3)
     m1.metric("Pool Size", len(active))
-    m2.metric("Sets Requested", sets, help=f"{sets} sets × {sum(quotas.values())} questions = {required_total} needed")
-    if allow_repeats:
-        m3.metric("Reused question slots", sum(c.repeated for c in capacities),
-                  help="Places in the sets that are filled by a question that another set also has")
-    else:
-        m3.metric("Utilization", f"{100.0 * required_total / len(active):.1f}%",
-                  help="Share of the unique pool this request uses (over 100% is not possible)")
-
-    feasible = True
-    split_total = sum(quotas.values())
-    if split_total != per_set:
-        feasible = False
-        st.error(
-            f"⛔ The difficulty split adds up to {split_total}, but there are {per_set} questions per set. "
-            f"Make the Easy, Medium and Hard numbers add up to {per_set}."
-        )
-    if split_total < 1:
-        feasible = False
+    m2.metric("Posts", len(posts))
+    m3.metric("Papers requested", papers_total,
+              help="; ".join(f"{p['name']}: {p['sets']} sets × {p['per_set']} questions" for p in posts))
 
     unanswered = [q for q in active if not q.answer]
     allow_missing = False
@@ -636,37 +858,46 @@ def _step_configure(active: List[Question]) -> Optional[Dict]:
                 "or tick the box above."
             )
 
-    message = split_error_message(capacities)
-    if not message and allow_repeats and split_total >= 1:
-        message = openings_error_message(pools, quotas, sets)
-    if message:
+    messages = [f"{plan.name + ': ' if several else ''}{message}" for plan, _, message, _ in checked if message]
+    if messages:
         feasible = False
-        st.error(f"⛔ Generation blocked. {message}")
-    elif allow_repeats:
-        rows = [
-            {"Difficulty": c.difficulty, "Available": c.available,
-             "Per set": c.per_set, "Reused slots": c.repeated}
-            for c in capacities
-        ]
+        st.error("⛔ Generation blocked. " + " ".join(messages))
+    rows = []
+    for plan, capacities, _, reused_from_posts in checked:
+        for c in capacities:
+            row = {"Post": plan.name} if several else {}
+            row.update({"Block": c.difficulty, "Available": c.available, "Per set": c.per_set})
+            if several:
+                row["Reused from earlier posts"] = reused_from_posts.get(c.difficulty, 0)
+            if allow_repeats:
+                row["Reused slots"] = c.repeated
+            else:
+                row.update({"Needed": c.required, "Left over": c.available - c.required})
+            rows.append(row)
+    if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    else:
-        rows = [
-            {"Difficulty": c.difficulty, "Available": c.available,
-             "Needed": c.required, "Left over": c.available - c.required}
-            for c in capacities
-        ]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    reuse_total = sum(sum(r.values()) for _, _, _, r in checked)
+    if several and reuse_total and not messages:
+        st.info(f"{reuse_total} question(s) were already used by an earlier post and are picked again at random, "
+                "because the blocks do not have enough unused questions. No paper holds a question twice, and "
+                "each paper's sources file names the earlier post.")
 
     style = "letters" if label_style.startswith("Set A") else "numbers"
     return {
-        "sets": sets,
-        "per_set": per_set,
-        "quotas": quotas,
+        "posts": posts,
         "label_style": style,
         "meta": meta,
         "allow_repeats": allow_repeats,
+        "sequential": sequential,
+        "shuffle_order": shuffle_order,
+        "blockwise": blockwise,
         "feasible": feasible,
     }
+
+
+def generator_check_posts(pools, posts: List[Dict], allow_repeats: bool):
+    """Capacity of every post against what the posts before it leave in the pool."""
+    return check_posts(pools, [PostPlan(p["name"], p["sets"], p["quotas"]) for p in posts], allow_repeats)
 
 
 # --------------------------------------------------------------------------- #
@@ -675,30 +906,42 @@ def _step_configure(active: List[Question]) -> Optional[Dict]:
 def _config_key(config: Dict, active: List[Question]) -> tuple:
     meta: PaperMeta = config["meta"]
     return (
-        config["sets"],
-        config["per_set"],
-        tuple(sorted(config["quotas"].items())),
+        tuple((p["name"], p["sets"], p["per_set"], tuple(sorted(p["quotas"].items())), p["title"])
+              for p in config["posts"]),
         config["label_style"],
         config["allow_repeats"],
+        config["sequential"],
+        config["shuffle_order"],
+        config["blockwise"],
         tuple(sorted(vars(meta).items())),
         tuple(q.uid for q in active),
     )
 
 
-def _generate(config: Dict, active: List[Question]) -> None:
+def _generate(config: Dict, active: List[Question], autosave: bool = True) -> None:
     try:
-        with st.spinner("Generating randomized, disjoint papers…"):
-            papers = generate_papers_by_difficulty(
-                _pools_by_difficulty(active),
-                config["quotas"],
-                config["sets"],
+        with st.spinner("Generating papers…"):
+            plans = [PostPlan(p["name"], p["sets"], p["quotas"]) for p in config["posts"]]
+            papers = generate_posts(
+                _pools_by_block(active),
+                plans,
                 config["label_style"],
                 allow_repeats=config["allow_repeats"],
+                sequential=config["sequential"],
+                shuffle_order=config["shuffle_order"],
+                blockwise=config["blockwise"],
             )
             meta: PaperMeta = config["meta"]
-            docx_files = {p.label: build_paper_docx(p, meta) for p in papers}
-            source_files = {p.label: build_sources_txt(p, meta) for p in papers}
-            key_files = {p.label: build_answer_key_docx(p, meta) for p in papers}
+            several = len(plans) > 1
+            titles = {p["name"]: p["title"] for p in config["posts"]}
+            for paper in papers:
+                if titles.get(paper.post):  # this post has its own title on the paper
+                    paper.meta = dataclasses.replace(meta, exam_name=titles[paper.post])
+                if not several:
+                    paper.post = ""  # a single post needs no folder or name in the files
+            docx_files = [build_paper_docx(p, meta) for p in papers]
+            source_files = [build_sources_txt(p, meta) for p in papers]
+            key_files = [build_answer_key_docx(p, meta) for p in papers]
             zip_bytes = build_zip(papers, meta)
     except GenerationError as exc:
         st.error(f"⛔ {exc}")
@@ -707,9 +950,19 @@ def _generate(config: Dict, active: List[Question]) -> None:
         st.error(f"Export failed: {exc.__class__.__name__}: {exc}")
         return
 
+    saved, save_error = None, ""
+    if autosave:  # everything at once into a folder on the Desktop
+        try:
+            saved = save_package(papers, meta, desktop_dir() / SAVE_FOLDER)
+        except Exception as exc:  # e.g. the app runs on a server without a Desktop
+            save_error = f"{exc.__class__.__name__}: {exc}"
+
     st.session_state.papers = {
+        "saved": saved,
+        "save_error": save_error,
         "papers": papers,
         "meta": meta,
+        "quotas": {p["name"] if several else "": dict(p["quotas"]) for p in config["posts"]},
         "docx": docx_files,
         "sources": source_files,
         "keys": key_files,
@@ -718,14 +971,21 @@ def _generate(config: Dict, active: List[Question]) -> None:
     }
 
 
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
 def _step_export(config: Optional[Dict], active: List[Question]) -> None:
     st.markdown("#### 4 · Generate and export")
     if config is None:
         return
 
+    autosave = st.checkbox("Save every paper, answer key and sources file to a folder on the Desktop when "
+                           "generating", value=True, key="cfg_autosave",
+                           help=f"Creates Desktop\\{SAVE_FOLDER}\\<exam>_All_Sets_<date>_<time> with one folder per "
+                                "set (and per post). Works when the app runs on your own PC.")
     generate_disabled = not config["feasible"] or not active
     if st.button("Generate question papers", type="primary", disabled=generate_disabled):
-        _generate(config, active)
+        _generate(config, active, autosave)
 
     result = st.session_state.papers
     if not result:
@@ -741,28 +1001,60 @@ def _step_export(config: Optional[Dict], active: List[Question]) -> None:
         for question in paper.questions:
             uses[question.uid] = uses.get(question.uid, 0) + 1
     reused = sum(1 for count in uses.values() if count > 1)
+    several = any(p.post for p in papers)
+    # Papers of one post must start differently; posts never share questions, so this holds overall.
     first_questions = len({paper.questions[0].uid for paper in papers})
     st.markdown(
         ('<span class="qpm-badge">✓ Disjoint sets</span>' if not reused else
          f'<span class="qpm-badge">↻ {reused} question(s) used in more than one set</span>')
         + (f'<span class="qpm-badge">✓ {first_questions} different opening questions</span>')
-        + '<span class="qpm-badge">✓ Difficulty split met</span>',
+        + '<span class="qpm-badge">✓ Block split met</span>',
         unsafe_allow_html=True,
     )
+    made: Dict[str, int] = {}
+    for paper in papers:
+        made[paper.post or config["posts"][0]["name"]] = made.get(paper.post or config["posts"][0]["name"], 0) + 1
+    st.caption("Sets generated: " + " · ".join(
+        f"{p['name']}: {made.get(p['name'], 0)} of {p['sets']}" for p in config["posts"]
+    ) + ". This list shows the settings as they are now; if they differ from the generated papers, "
+        "press Generate again.")
     st.download_button(
         "⬇ Download all sets (.zip)",
         data=result["zip"],
         file_name=zip_filename(meta),
         mime="application/zip",
         type="primary",
+        key="dl_zip",
+        on_click="ignore",  # a click must not rerun the page while the browser is still fetching the file
     )
+    if result.get("saved"):
+        st.success(f"All sets are saved in `{result['saved']}` (one folder per set).")
+        if hasattr(os, "startfile") and st.button("📂 Open the folder", key="open_saved"):
+            os.startfile(str(result["saved"]))  # Windows only; the app runs on this PC
+    elif result.get("save_error"):
+        st.warning(f"The Desktop folder could not be written ({result['save_error']}).")
+    if st.button("💾 Save all sets to a folder on the Desktop again", key="save_again",
+                 help="Writes a new dated folder with the same files; nothing is overwritten."):
+        try:
+            result["saved"] = save_package(papers, meta, desktop_dir() / SAVE_FOLDER)
+            result["save_error"] = ""
+        except OSError as exc:
+            st.error(f"Could not save the files: {exc}")
+        else:
+            st.rerun()
+    st.caption("The folder is created on the computer that runs the app, so it is meant for running the app on "
+               "your own PC or office server.")
 
-    for paper in papers:
+    current_post = None
+    for index, paper in enumerate(papers):
+        if several and paper.post != current_post:
+            current_post = paper.post
+            st.markdown(f"##### {current_post}")
         with st.container(border=True):
             head_left, head_docx, head_key, head_sources = st.columns([3, 1, 1, 1])
+            quotas = result["quotas"].get(paper.post if several else "", {})
             mix = ", ".join(
-                f"{level} {sum(1 for q in paper.questions if q.difficulty == level)}"
-                for level in DIFFICULTY_LEVELS
+                f"{name} {sum(1 for q in paper.questions if q.difficulty == name)}" for name in quotas
             )
             head_left.markdown(
                 f'<div class="qpm-set-title">{html.escape(paper.label)}</div>'
@@ -772,36 +1064,39 @@ def _step_export(config: Optional[Dict], active: List[Question]) -> None:
             answered = sum(1 for q in paper.questions if q.answer)
             head_key.download_button(
                 "⬇ Answer key (.docx)",
-                data=result["keys"][paper.label],
+                data=result["keys"][index],
                 file_name=answer_key_filename(paper, meta),
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key=f"key_{paper.label}",
+                mime=DOCX_MIME,
+                key=f"key_{index}",
                 width="stretch",
                 disabled=answered == 0,
+                on_click="ignore",
                 help=(f"Answers for {answered} of {len(paper.questions)} questions." if answered else
                       "No answers are known for this set. Upload an answer key in step 1."),
             )
             head_sources.download_button(
                 "⬇ Sources (.txt)",
-                data=result["sources"][paper.label],
+                data=result["sources"][index],
                 file_name=sources_filename(paper, meta),
                 mime="text/plain",
-                key=f"src_{paper.label}",
+                key=f"src_{index}",
                 width="stretch",
+                on_click="ignore",
                 help="Which document and question number each question was taken from. Not part of the paper.",
             )
             head_docx.download_button(
                 "⬇ Word (.docx)",
-                data=result["docx"][paper.label],
+                data=result["docx"][index],
                 file_name=paper_filename(paper, meta),
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key=f"dl_{paper.label}",
+                mime=DOCX_MIME,
+                key=f"dl_{index}",
                 width="stretch",
+                on_click="ignore",
             )
             with st.expander("Preview questions"):
                 for number, question in enumerate(paper.questions, start=1):
                     st.markdown(f"**{number}.** {_md_escape(question.stem)} "
-                                f"*({question.difficulty or 'unset'} · {_md_escape(question.source)}, "
+                                f"*({_md_escape(question.difficulty or 'unset')} · {_md_escape(question.source)}, "
                                 f"question {question.source_no or '?'}"
                                 f"{' · answer ' + question.answer if question.answer else ''})*")
                     for blob in question.images:
@@ -823,8 +1118,8 @@ def main() -> None:
 
     st.markdown(
         '<div class="qpm-hero"><h1>📝 Question Paper Maker</h1>'
-        "<p>Merge Easy, Medium and Hard question banks, audit the pool, and export disjoint, "
-        "randomized Word papers with the chosen difficulty mix.</p></div>",
+        "<p>Combine question banks in blocks, audit the pool, and export disjoint, "
+        "randomized Word papers with the chosen number of questions from each block.</p></div>",
         unsafe_allow_html=True,
     )
 

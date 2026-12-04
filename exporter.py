@@ -15,11 +15,13 @@ from __future__ import annotations
 import copy
 import io
 import math
+import os
 import re
 import unicodedata
 import zipfile
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -638,6 +640,24 @@ def _end_questions_on_even_page(body, rough_work) -> None:
         final.remove(title_page)
 
 
+def _keep_template_spacing(paragraph) -> None:
+    """Give a List Paragraph its template look (no gap between items) after the style's
+    contextualSpacing was removed for the question list. Keeps the front page as in the sample."""
+    if paragraph.style is None or paragraph.style.name != "List Paragraph":
+        return
+    p_pr = paragraph._p.get_or_add_pPr()
+    if p_pr.find(qn("w:contextualSpacing")) is not None:
+        return
+    element = OxmlElement("w:contextualSpacing")
+    later = ("mirrorIndents", "suppressOverlap", "jc", "textDirection", "textAlignment",
+             "textboxTightWrap", "outlineLvl", "divId", "rPr", "sectPr", "pPrChange")
+    for child in p_pr:
+        if child.tag in {qn(f"w:{name}") for name in later}:
+            child.addprevious(element)
+            return
+    p_pr.append(element)
+
+
 def _build_from_template(paper: Paper, meta: PaperMeta) -> bytes:
     """Fill the question-paper template for one set. The set's name is not printed in the paper."""
     document = Document(str(TEMPLATE_PATH))
@@ -670,6 +690,7 @@ def _build_from_template(paper: Paper, meta: PaperMeta) -> bytes:
     instructions = _find_table(document, "Read the following")
     five_options = any(len(question.items) >= 5 for question in paper.questions)
     for paragraph in instructions.rows[0].cells[0].paragraphs:
+        _keep_template_spacing(paragraph)
         for run in paragraph.runs:
             if "(25 " in run.text:
                 run.text = run.text.replace("(25 ", f"({question_count} ")
@@ -699,6 +720,7 @@ def _build_from_template(paper: Paper, meta: PaperMeta) -> bytes:
 
 def build_paper_docx(paper: Paper, meta: PaperMeta) -> bytes:
     """Render one paper as a .docx, in the sample paper format when ``QNS.docx`` is present."""
+    meta = paper.meta or meta
     if TEMPLATE_PATH.exists():
         return _build_from_template(paper, meta)
     return _build_generic_docx(paper, meta)
@@ -747,7 +769,12 @@ def safe_filename(text: str) -> str:
 
 
 def paper_filename(paper: Paper, meta: PaperMeta) -> str:
-    prefix = safe_filename(meta.exam_name) if meta.exam_name.strip() else "Question_Paper"
+    """``<exam>_<post>_Set_A.docx``; the post part only exists when the papers are made for several posts."""
+    meta = paper.meta or meta
+    parts = [safe_filename(meta.exam_name) if meta.exam_name.strip() else ""]
+    if paper.post:
+        parts.append(safe_filename(paper.post))
+    prefix = "_".join(p for p in parts if p) or "Question_Paper"
     return f"{prefix}_{safe_filename(paper.label)}.docx"
 
 
@@ -757,7 +784,7 @@ def sources_filename(paper: Paper, meta: PaperMeta) -> str:
 
 def build_sources_txt(paper: Paper, meta: PaperMeta) -> bytes:
     """The source report as bytes (UTF-8 with a BOM, so Notepad shows every script correctly)."""
-    return build_source_report(paper, meta).encode("utf-8-sig")
+    return build_source_report(paper, paper.meta or meta).encode("utf-8-sig")
 
 
 def answer_key_filename(paper: Paper, meta: PaperMeta) -> str:
@@ -772,6 +799,7 @@ def build_answer_key_docx(paper: Paper, meta: PaperMeta) -> bytes:
     are printed a., b., c. ... in the same order as in the paper, so the key uses the same letters.
     A question whose answer is not known shows ``?``.
     """
+    meta = paper.meta or meta
     document = Document()
     section = document.sections[0]
     section.page_height, section.page_width = Cm(29.7), Cm(21.0)
@@ -849,20 +877,82 @@ def zip_filename(meta: PaperMeta) -> str:
     return f"{prefix}_All_Sets.zip"
 
 
+def package_files(papers: Sequence[Paper], meta: PaperMeta) -> List[Tuple[str, bytes]]:
+    """Every file of the package as ``(relative path, bytes)``, one folder per set::
+
+        <exam>_All_Sets/
+            [<post>/]            (only when the papers are made for several posts)
+            Set_A/
+                <exam>_Set_A_Question_Paper.docx
+                <exam>_Set_A_Answer_Key.docx      (only when an answer is known)
+                <exam>_Set_A_Sources.txt
+            Set_B/
+                ...
+
+    Everything sits inside one top folder, so unzipping never scatters files.
+    """
+    root = zip_filename(meta)[:-4]
+    used: List[tuple] = []
+    files: List[Tuple[str, bytes]] = []
+    for paper in papers:
+        stem = paper_filename(paper, meta)[:-5]  # "<exam>_Set_A"
+        post_folder = safe_filename(paper.post) if paper.post else ""
+        folder, counter = safe_filename(paper.label), 2
+        while (post_folder, folder) in used:  # guard against identical labels
+            folder = f"{safe_filename(paper.label)}_{counter}"
+            stem = f"{stem}_{counter}"
+            counter += 1
+        used.append((post_folder, folder))
+        prefix = f"{root}/{post_folder}/{folder}/{stem}" if post_folder else f"{root}/{folder}/{stem}"
+        files.append((f"{prefix}_Question_Paper.docx", build_paper_docx(paper, meta)))
+        if has_answers(paper):
+            files.append((f"{prefix}_Answer_Key.docx", build_answer_key_docx(paper, meta)))
+        files.append((f"{prefix}_Sources.txt", build_sources_txt(paper, meta)))
+    return files
+
+
 def build_zip(papers: Sequence[Paper], meta: PaperMeta) -> bytes:
-    """Bundle every paper into one ZIP archive (in memory)."""
+    """Bundle every set into one ZIP archive (in memory); see :func:`package_files` for the layout."""
     buffer = io.BytesIO()
-    used: List[str] = []
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for paper in papers:
-            name = paper_filename(paper, meta)
-            base, counter = name[:-5], 2
-            while name in used:  # guard against identical labels
-                name = f"{base}_{counter}.docx"
-                counter += 1
-            used.append(name)
-            archive.writestr(name, build_paper_docx(paper, meta))
-            archive.writestr(name[:-5] + "_Sources.txt", build_sources_txt(paper, meta))
-            if has_answers(paper):
-                archive.writestr(name[:-5] + "_AnswerKey.docx", build_answer_key_docx(paper, meta))
+        for path, data in package_files(papers, meta):
+            archive.writestr(path, data)
     return buffer.getvalue()
+
+
+def desktop_dir() -> Path:
+    """The user's Desktop folder (also when Windows has moved it, e.g. to OneDrive)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import uuid
+
+            class _Guid(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_ulong), ("b", ctypes.c_ushort), ("c", ctypes.c_ushort),
+                            ("d", ctypes.c_ubyte * 8)]
+
+            g = uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")  # FOLDERID_Desktop
+            guid = _Guid(g.time_low, g.time_mid, g.time_hi_version, (ctypes.c_ubyte * 8)(*g.bytes[8:]))
+            path = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)) == 0:
+                return Path(path.value)
+        except Exception:  # fall back to the usual place
+            pass
+    return Path.home() / "Desktop"
+
+
+def save_package(papers: Sequence[Paper], meta: PaperMeta, base_dir: Path) -> Path:
+    """Write the package as ordinary folders under ``base_dir`` (for browsers that refuse .zip downloads).
+
+    A new folder is made every time (``<exam>_All_Sets_<date>_<time>``), so nothing is overwritten.
+    Returns that folder.
+    """
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    files = package_files(papers, meta)
+    top = files[0][0].split("/", 1)[0] if files else zip_filename(meta)[:-4]
+    target = Path(base_dir) / f"{top}_{stamp}"
+    for path, data in files:
+        destination = target / Path(*path.split("/")[1:])
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+    return target
