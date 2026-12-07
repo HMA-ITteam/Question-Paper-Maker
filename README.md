@@ -12,7 +12,7 @@ Question Paper Maker/
 ├── readers.py        # File readers: .docx, .pdf, .txt, .csv, .xlsx -> lines
 ├── parser.py         # Noise removal, question segmentation, cleanup, de-duplication
 ├── generator.py      # Capacity validation, disjoint random sampling, invariant checks
-├── exporter.py       # fills the QNS.docx template for each set, ZIP bundling, saving to the Desktop
+├── exporter.py       # fills the QNS.docx template for each set, ZIP bundling, saving to Downloads
 ├── sources.py        # per-set source report and plain-text answer key
 ├── answerkey.py      # reads answer keys and matches them to questions by number
 ├── QNS.docx          # the question-paper template
@@ -91,7 +91,7 @@ python -m pytest tests -v
    while a chosen question has no answer (unless you tick the override) or the pool is too small.
 4. **Export.** Generate the papers, then download for each set: the question paper (`.docx`), its answer key
    (`.docx`, a table) and the source list (`.txt`), or everything as one `.zip`: one folder per set (`Set_A/`, `Set_B/` ...), each with the question paper, the answer key and the sources file (with several posts there is one folder per post first).
-   The same folders are also **saved to the Desktop** when you generate: `Desktop\Question Papers\<exam>_All_Sets_<date>_<time>` (tick box above the Generate button; use it if your browser blocks `.zip` downloads). *Open the folder* opens it, *Save again* writes a new dated copy. This works when the app runs on your own PC.
+   The same folders are also **saved to your Downloads folder** when you generate (`<home>/Downloads/<exam>_All_Sets_<date>_<time>`, no other folder in between; tick box above the Generate button; use it if your browser blocks `.zip` downloads). *Open the folder* opens it, *Save again* writes a new dated copy. This server-side folder appears only when you open the app on the same PC that runs it (`localhost`). On any other PC, or on the web, use the download buttons: your browser saves the files in that computer's own Downloads folder, whatever the operating system.
 
 ## What the parser removes
 
@@ -128,6 +128,7 @@ Options and sub-parts stay attached to their parent question. MCQ options are sh
   Generation is blocked while an included question has no answer, unless you tick the override.
 - **Several files per folder.** Each question file gets its own key. The upload step shows which key goes with which
   file, and after extraction every key is checked (answers in the key, questions in the file, matches, leftovers).
+- **Unlabelled and merged options.** Word-list options with no typed label are read as options even when the question has no `?`. If a question has 3 options and one holds the next option's label (`1947 d.1945`), it is split into two and flagged in the audit (`two options were typed on one line and were split: check them`). Merged options without a letter, or in a question that already has 4 options, are not repaired: correct the file or untick the question.
 - **Options stay with their question**, also when they continue on the next page, when options are plain numbers
   (`22`, `1872`, `6.5`) or unlabelled lines, and when page numbers or running headers fall in between.
 - **Different layouts.** Numbers glued to the text (`39.Which`), missing dots (`30 text`), spaces before the label's dot or bracket (`1 . text`, `a )x`), Word lists mixed with typed numbers, options on one line and wrapped stems (`(CT)?`) are recognised.

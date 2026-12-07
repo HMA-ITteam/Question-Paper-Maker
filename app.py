@@ -20,6 +20,7 @@ import dataclasses
 import hashlib
 import html
 import os
+from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 import pandas as pd
@@ -33,7 +34,7 @@ from exporter import (
     build_sources_txt,
     build_zip,
     paper_filename,
-    desktop_dir,
+    downloads_dir,
     save_package,
     sources_filename,
     zip_filename,
@@ -50,7 +51,6 @@ from models import Paper, PaperMeta, ParseReport, Question
 from parser import parse_grouped
 from readers import SUPPORTED_EXTENSIONS
 
-SAVE_FOLDER = "Question Papers"  # inside the Desktop
 
 # --------------------------------------------------------------------------- #
 # Page setup and styling                                                      #
@@ -918,6 +918,19 @@ def _config_key(config: Dict, active: List[Question]) -> tuple:
     )
 
 
+def _is_local_session() -> bool:
+    """True when the browser runs on the same computer as the app (then its Downloads folder is this one).
+
+    On a server (Streamlit Cloud, an office PC) the app cannot write to the visitor's Downloads folder;
+    only the browser's own download can, so the server-side folder is offered to local sessions only.
+    """
+    try:
+        host = (st.context.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        return host in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
+
+
 def _generate(config: Dict, active: List[Question], autosave: bool = True) -> None:
     try:
         with st.spinner("Generating papers…"):
@@ -951,11 +964,11 @@ def _generate(config: Dict, active: List[Question], autosave: bool = True) -> No
         return
 
     saved, save_error = None, ""
-    if autosave:  # everything at once into a folder on the Desktop
+    if autosave:  # everything at once into a folder in Downloads
         try:
-            saved = save_package(papers, meta, desktop_dir() / SAVE_FOLDER)
-        except Exception as exc:  # e.g. the app runs on a server without a Desktop
-            save_error = f"{exc.__class__.__name__}: {exc}"
+            saved = save_package(papers, meta, downloads_dir())
+        except Exception as exc:  # e.g. the app runs on a server without a Downloads folder
+            save_error = exc.__class__.__name__  # never show the server's folder path
 
     st.session_state.papers = {
         "saved": saved,
@@ -979,10 +992,14 @@ def _step_export(config: Optional[Dict], active: List[Question]) -> None:
     if config is None:
         return
 
-    autosave = st.checkbox("Save every paper, answer key and sources file to a folder on the Desktop when "
-                           "generating", value=True, key="cfg_autosave",
-                           help=f"Creates Desktop\\{SAVE_FOLDER}\\<exam>_All_Sets_<date>_<time> with one folder per "
-                                "set (and per post). Works when the app runs on your own PC.")
+    local = _is_local_session()
+    autosave = local and st.checkbox(
+        "Also save every paper, answer key and sources file to a folder in Downloads when generating",
+        value=True, key="cfg_autosave",
+        help="Creates Downloads/<exam>_All_Sets_<date>_<time> with one folder per set (and per post).")
+    if not local:
+        st.caption("Use the download buttons below: your browser saves the files in the Downloads folder of "
+                   "your own computer.")
     generate_disabled = not config["feasible"] or not active
     if st.button("Generate question papers", type="primary", disabled=generate_disabled):
         _generate(config, active, autosave)
@@ -1027,23 +1044,24 @@ def _step_export(config: Optional[Dict], active: List[Question]) -> None:
         key="dl_zip",
         on_click="ignore",  # a click must not rerun the page while the browser is still fetching the file
     )
-    if result.get("saved"):
-        st.success(f"All sets are saved in `{result['saved']}` (one folder per set).")
-        if hasattr(os, "startfile") and st.button("📂 Open the folder", key="open_saved"):
-            os.startfile(str(result["saved"]))  # Windows only; the app runs on this PC
-    elif result.get("save_error"):
-        st.warning(f"The Desktop folder could not be written ({result['save_error']}).")
-    if st.button("💾 Save all sets to a folder on the Desktop again", key="save_again",
-                 help="Writes a new dated folder with the same files; nothing is overwritten."):
-        try:
-            result["saved"] = save_package(papers, meta, desktop_dir() / SAVE_FOLDER)
-            result["save_error"] = ""
-        except OSError as exc:
-            st.error(f"Could not save the files: {exc}")
-        else:
-            st.rerun()
-    st.caption("The folder is created on the computer that runs the app, so it is meant for running the app on "
-               "your own PC or office server.")
+    if local:
+        if result.get("saved"):
+            st.success(f"All sets are also saved in the Downloads folder: `Downloads/{Path(result['saved']).name}` "
+                       "(one folder per set).")
+            if hasattr(os, "startfile") and st.button("📂 Open the folder", key="open_saved"):
+                os.startfile(str(result["saved"]))  # Windows only; the browser is on this PC
+        elif result.get("save_error"):
+            st.warning("The Downloads folder could not be written. Use the download buttons instead.")
+        if st.button("💾 Save all sets to a folder in Downloads again", key="save_again",
+                     help="Writes a new dated folder with the same files; nothing is overwritten."):
+            try:
+                result["saved"] = save_package(papers, meta, downloads_dir())
+                result["save_error"] = ""
+            except OSError as exc:
+                st.error(f"Could not save the files to the Downloads folder ({exc.__class__.__name__}). "
+                         "Use the download buttons instead.")
+            else:
+                st.rerun()
 
     current_post = None
     for index, paper in enumerate(papers):

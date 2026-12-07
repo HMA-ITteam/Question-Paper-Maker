@@ -920,8 +920,8 @@ def build_zip(papers: Sequence[Paper], meta: PaperMeta) -> bytes:
     return buffer.getvalue()
 
 
-def desktop_dir() -> Path:
-    """The user's Desktop folder (also when Windows has moved it, e.g. to OneDrive)."""
+def downloads_dir() -> Path:
+    """The user's Downloads folder: ``<home>/Downloads`` (the Windows known folder if it was moved)."""
     if os.name == "nt":
         try:
             import ctypes
@@ -931,14 +931,14 @@ def desktop_dir() -> Path:
                 _fields_ = [("a", ctypes.c_ulong), ("b", ctypes.c_ushort), ("c", ctypes.c_ushort),
                             ("d", ctypes.c_ubyte * 8)]
 
-            g = uuid.UUID("B4BFCC3A-DB2C-424C-B029-7FE99A87C641")  # FOLDERID_Desktop
+            g = uuid.UUID("374DE290-123F-4565-9164-39C4925E467B")  # FOLDERID_Downloads
             guid = _Guid(g.time_low, g.time_mid, g.time_hi_version, (ctypes.c_ubyte * 8)(*g.bytes[8:]))
             path = ctypes.c_wchar_p()
             if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)) == 0:
                 return Path(path.value)
         except Exception:  # fall back to the usual place
             pass
-    return Path.home() / "Desktop"
+    return Path.home() / "Downloads"
 
 
 def save_package(papers: Sequence[Paper], meta: PaperMeta, base_dir: Path) -> Path:
