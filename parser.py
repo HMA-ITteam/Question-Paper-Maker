@@ -680,6 +680,29 @@ def _expand_inline_item(label: str, body: str) -> List[List[str]]:
     return expanded
 
 
+_EMBEDDED_LABEL_RE = re.compile(r"^(.*?\S)\s+\(?([A-Ea-e])[.)]\s*(\S.*)$")
+
+
+def _split_merged_options(raw_items: List[list]) -> List[list]:
+    """Repair options typed on one line, e.g. ``1947 d.1945`` (the next option's label is inside the text).
+
+    Only used when the question has fewer than 4 options and the split gives exactly 4 or 5, with the
+    embedded label being the next letter in sequence.
+    """
+    if not 2 <= len(raw_items) < 4 or any(item[2] for item in raw_items):
+        return raw_items
+    result: List[list] = []
+    for label, text, pictures in raw_items:
+        while True:
+            match = _EMBEDDED_LABEL_RE.match(text)
+            if not match or match.group(2).lower() != chr(ord("a") + len(result) + 1):
+                break
+            result.append([label, match.group(1), ()])
+            label, text = match.group(2), match.group(3)
+        result.append([label, text, pictures])
+    return result if len(result) in (4, 5) else raw_items
+
+
 def finalize(draft: _Draft, source: str) -> Optional[Question]:
     """Turn a draft into a clean :class:`Question`, or ``None`` if it is not a question."""
     stem = _clean_text(draft.stem)
@@ -700,6 +723,13 @@ def finalize(draft: _Draft, source: str) -> Optional[Question]:
     if not raw_items:
         stem, inline = _split_inline_options(stem)
         raw_items = [[lbl, _clean_text(body), ()] for lbl, body in inline if _clean_text(body)]
+
+    split_items = _split_merged_options(raw_items)
+    if split_items is not raw_items:
+        raw_items = split_items
+        merged_fix = True
+    else:
+        merged_fix = False
 
     has_pictures = bool(stem_images) or any(item[2] for item in raw_items)
     if not stem and not raw_items and not has_pictures:
@@ -740,7 +770,14 @@ def finalize(draft: _Draft, source: str) -> Optional[Question]:
         and (stem.rstrip().endswith(_QUESTION_ENDINGS) or has_pictures)
         and short_options
     )
-    if numeric_ok or upper_labels or lower_mcq or other_script_mcq:
+    # Word list sub-items under a question carry no printed label (the label is the list bullet).
+    unlabelled_mcq = (
+        2 <= count <= MAX_OPTIONS
+        and not any(labels)
+        and bool(stem)
+        and (count in (4, 5) or not stem.rstrip().endswith(":"))
+    )
+    if numeric_ok or upper_labels or lower_mcq or other_script_mcq or unlabelled_mcq:
         kind = "mcq"
     elif raw_items:
         kind = "subparts"
@@ -763,6 +800,8 @@ def finalize(draft: _Draft, source: str) -> Optional[Question]:
         bound = []
 
     flags: List[str] = []
+    if merged_fix:
+        flags.append("two options were typed on one line and were split: check them")
     if not stem and not has_pictures:
         flags.append("no question text found: check the source PDF")
     if stem and len(stem.split()) < 3 and not has_pictures:
